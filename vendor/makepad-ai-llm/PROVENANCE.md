@@ -53,8 +53,22 @@ Local changes:
   non-UTF-8 values fail. This experiment makes no performance claim and does
   not change the one-worker default.
 
-Model interpretation, graph construction and numerical operations are
-unchanged. CUDA kernels remain in the pinned upstream CUDA crate; Metal and
+Vision-specific local changes:
+
+- Explicit CUDA-only vision construction checks the same device ordinal as the
+  language owner, and limits graph residency to one image grid. Text and Metal
+  construction retain their existing loaders.
+- The pinned projector contains BF16 tensors despite its `f16.gguf` filename.
+  CUDA vision preparation expands BF16 weights exactly to FP32 in a final arena
+  using a bounded 1 MiB input buffer. Source bytes and tensor dimensions/offsets
+  are preserved. BF16-origin vision disables FP16 GEMM and uses CUDA FP32 GEMM;
+  this is not CPU inference or a language-weight conversion.
+- Image embedding prefill accepts cancellation checks around each existing GPU
+  batch. Spatial RoPE retains the upstream section-major layout and whole-grid
+  chunk offsets. Hand-derived pixel/patch and spatial-position fixtures cover
+  this behaviour. Full independent numerical embedding parity is not claimed.
+
+Language model interpretation and numerical operations are unchanged. CUDA kernels remain in the pinned upstream CUDA crate; Metal and
 Unix upload execution retain their original paths. The Windows change affects
 initial byte transport and its bounded staging ownership; the explicit mapped
 session API also preserves the caller's existing mapping lifetime. These local
@@ -62,3 +76,51 @@ changes make no startup-time or numerical-parity claim before qualification.
 
 Cargo dependency activation and validation are managed by the service
 workspace. No upstream checkout is modified by this source copy.
+
+Continuous-prefill local addition:
+
+- `LlamaSession::prefill_slots` packs equal full chunks of real sequence-major
+  tokens, with separate KV regions, recurrent rows and RoPE positions. Partial
+  tails keep the prior solo path, and one final logit row is returned per slot.
+- Activation reservation is bounded by configured chunk size times resident
+  slot count. Empty-cache compaction retains the configured growth limits.
+- CUDA multi-row recurrent writes preserve dynamic row indices rather than
+  replacing them with an identity memcpy. This fixes lane-order state aliasing.
+- Packed CUDA prefill reuses dequantized weight slabs while retaining each
+  request's solo GEMM width and attention KV window. Changed attention-window
+  pointers invalidate captured graphs. Existing single-sequence execution and
+  CUDA kernel source remain unchanged.
+- Model-free layout and row-copy regression tests pass. Existing Qwen3.8-27B
+  Q4_K_M/RTX 4090 qualification at 16-token prefill passes exact GPU numeric
+  comparison, label/state isolation, cancellation/disconnection, mixed generation
+  and independent PowerShell CLI calls. Detailed local qualification receipts
+  live under the temporary `teamy-decision-batching-2378167409864b8da88d0eb42f859fa2/followup`
+  directory; broader model/backend numerical parity is not claimed.
+
+Intermediate decision-prefill addition:
+
+- Separate session graph keys and explicit output policies permit intermediate
+  text scoring chunks to omit CUDA output computation/readback. Retained graph
+  roots include recurrent state updates, attention KV writes via their cache
+  views, and any MTP hidden carry. Original input leaves remain available to
+  layout upload/validation; per-sequence math widths are preserved.
+- Final chunks keep the existing full output path. Reading outputs from a
+  state-only CUDA graph fails closed. Metal keeps its existing computation.
+- Optional `TEAMY_GGUF_HOST_SPLIT` diagnostics enable CUDA events before runtime
+  construction. No CUDA kernel sources or model weights are changed.
+- Local 100-process even/odd scores match the saved 16-token baseline exactly;
+  experimental larger chunks failed the numerical gate and were rejected.
+  Receipts are in `teamy-parity-optimization-20261009` under the local Temp folder.
+
+Stage attribution addition:
+
+- Optional `TEAMY_GGUF_KERNEL_PROFILE` records per-node CUDA event spans and
+  dequantization/activation-cast/cuBLAS substeps. It is disabled by default.
+  Captured timing records use external event nodes, so elapsed-time queries
+  operate on executed records rather than capture dependency markers. Events
+  are allocated before capture and retained until the graph is destroyed.
+- Instrumented spans include event overhead and must not be used as production
+  throughput measurements. Inclusive node spans and their substeps overlap.
+- CUDA arithmetic and request matrix widths are unchanged by this diagnostic.
+  Stage attribution and rejected optimization receipts are under
+  `teamy-perf-attribution-20261009` in the local Temp directory.

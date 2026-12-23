@@ -138,7 +138,7 @@ impl MappedEmbeddings {
         expected: [usize; 2],
         cancellation: &CancellationToken,
     ) -> eyre::Result<Self> {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let (header_bytes, metadata) =
             SafeTensors::read_metadata(&mapped).wrap_err("Read Julia embedding tensor index")?;
         let name = "encoder.embeddings.tok_embeddings.weight";
@@ -174,7 +174,7 @@ impl MappedEmbeddings {
         [rows, width]: [usize; 2],
         cancellation: &CancellationToken,
     ) -> eyre::Result<Self> {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         ensure!(
             rows > 0 && width > 0,
             "Julia embedding shape must be positive"
@@ -194,13 +194,13 @@ impl MappedEmbeddings {
         // Check every row, including rows not used by the first request. Chunk
         // boundaries retain prompt-independent validation and cancellation.
         for chunk in data.chunks(1024 * 1024) {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             ensure!(
                 crate::finite_scan::all_finite_f32_le(chunk),
                 "Julia embedding tensor contains nonfinite values"
             );
         }
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         Ok(Self {
             mapped,
             bytes,
@@ -214,7 +214,7 @@ impl MappedEmbeddings {
         input_ids: &[i64],
         cancellation: &CancellationToken,
     ) -> eyre::Result<Vec<f32>> {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let elements = input_ids
             .len()
             .checked_mul(self.width)
@@ -224,7 +224,7 @@ impl MappedEmbeddings {
             .try_reserve_exact(elements)
             .wrap_err("Allocate Julia input embeddings")?;
         for &token in input_ids {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             let row = usize::try_from(token).wrap_err("Julia token index must be nonnegative")?;
             ensure!(
                 row < self.rows,
@@ -253,11 +253,13 @@ impl MappedEmbeddings {
                 .get(start..end)
                 .ok_or_else(|| eyre::eyre!("Julia embedding row is outside the checkpoint"))?;
             values.extend(
-                data.chunks_exact(4)
-                    .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four-byte chunk"))),
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes)),
             );
         }
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         Ok(values)
     }
 }
@@ -293,7 +295,7 @@ pub(crate) struct PreparedCheckpoint {
 impl PreparedCheckpoint {
     #[tracing::instrument(level = "debug", name = "julia_checkpoint_prepare", skip_all)]
     pub(crate) fn load(model_dir: &Path, cancellation: &CancellationToken) -> eyre::Result<Self> {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let config: EncoderConfig = facet_json::from_str(&std::fs::read_to_string(
             model_dir.join("encoder/config.json"),
         )?)?;
@@ -337,7 +339,7 @@ impl PreparedCheckpoint {
                 "Unsupported rotary configuration"
             );
         }
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(windows)]
@@ -400,7 +402,7 @@ impl<B: JuliaBackend> JuliaModel<B> {
         cancellation: &CancellationToken,
         matmul_mode: MatmulMode,
     ) -> eyre::Result<Self> {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let PreparedCheckpoint {
             config,
             julia,
@@ -419,7 +421,7 @@ impl<B: JuliaBackend> JuliaModel<B> {
             loader.norm("encoder.embeddings.norm", width, false, config.norm_eps)?;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for index in 0..config.num_hidden_layers {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             let prefix = format!("encoder.layers.{index}");
             let local = index % config.global_attn_every_n_layers != 0;
             layers.push(EncoderLayer {
@@ -552,7 +554,7 @@ impl<B: JuliaBackend> JuliaModel<B> {
         let (cos, sin) =
             rotary_tables::<B>(length, head_width, self.layers[0].rope_theta, &self.device);
         for (index, layer) in self.layers.iter().enumerate() {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             let _span = tracing::debug_span!("julia_encoder_layer", index).entered();
             let normalized = match &layer.attention_norm {
                 Some(norm) => norm.forward(hidden.clone()),
@@ -591,7 +593,7 @@ impl<B: JuliaBackend> JuliaModel<B> {
                 .select(0, type_id)
                 .unsqueeze::<3>();
         for (index, layer) in self.head.iter().enumerate() {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             let _span = tracing::debug_span!("julia_decision_layer", index).entered();
             let attended = attention(
                 layer
@@ -610,7 +612,7 @@ impl<B: JuliaBackend> JuliaModel<B> {
             );
             hidden = hidden + layer.linear2.forward(intermediate, self.matmul_mode);
         }
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let positions = Tensor::<B, 1, Int>::from_data(
             TensorData::new(encoded.marker_positions.clone(), [encoded.option_count()]),
             &self.device,
@@ -642,7 +644,7 @@ impl<B: Backend> Loader<'_, B> {
         name: &str,
         expected: [usize; D],
     ) -> eyre::Result<Tensor<B, D>> {
-        self.cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(self.cancellation)?;
         let view = self
             .tensors
             .tensor(name)
@@ -662,8 +664,10 @@ impl<B: Backend> Loader<'_, B> {
         );
         let values = view
             .data()
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four-byte chunk")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
             .collect::<Vec<_>>();
         Ok(Tensor::from_data(
             TensorData::new(values, expected),

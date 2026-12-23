@@ -47,6 +47,20 @@ impl Runtime {
         }
     }
 
+    pub(super) fn replace_mutable_arena(&self, arena: &mut Arena, _ctx: &Context) -> Result<()> {
+        match *arena {}
+    }
+
+    pub(super) fn live_features(&self) -> Result<CudaDeviceFeatures> {
+        Err(LlamaError::unsupported(unavailable_reason()))
+    }
+    pub(super) fn scratch_bytes(&self) -> usize {
+        0
+    }
+    pub(super) fn arena_bytes(&self, arena: &Arena) -> (usize, usize) {
+        match *arena {}
+    }
+
     pub(super) fn reserve_main_buffer_size(
         &self,
         _weights: &LoadedGgufWeights,
@@ -146,6 +160,10 @@ impl RawSession {
 }
 
 impl Compiled {
+    pub(super) fn omit_intermediate_outputs(&mut self) -> Result<()> {
+        match *self {}
+    }
+
     pub(super) fn decode(&self) -> &HybridDecodeGraph {
         match *self {}
     }

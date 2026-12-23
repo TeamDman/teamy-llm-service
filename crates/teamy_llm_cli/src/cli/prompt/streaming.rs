@@ -3,7 +3,7 @@ use std::{future::Future, time::Duration};
 
 use eyre::{Result, WrapErr, bail};
 use teamy_cancellation::CancellationToken;
-use teamy_llm_core::{GenerateEvent, GenerateRequest, GenerateResult};
+use teamy_llm_core::{GenerateEvent, GenerateRequest, GenerateResult, RemoteLogEvent};
 use teamy_llm_service::vox_api::TeamyLlmClient;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -59,16 +59,19 @@ where
     let mut result = None;
     let mut events_closed = false;
     let mut cancel_sent = false;
+    let mut cancel_completed = false;
+    let mut cancel_deadline = None;
     let mut deadline = None;
     loop {
         if events_closed && let Some(result) = result.take() {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             return result;
         }
         // The deadline only starts after one terminal signal, or an explicit
         // cancellation. Normal model loading/generation is not capped here.
         let until = deadline
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60));
+        let cancel_until = cancel_deadline.unwrap_or(until);
         tokio::select! {
             reply = &mut rpc, if result.is_none() => {
                 result = Some(reply);
@@ -85,13 +88,20 @@ where
             }
             _ = wait_cancelled(cancellation), if !cancel_sent => {
                 cancel_sent = true;
-                tokio::time::timeout(CANCEL_SEND_TIMEOUT, &mut cancel_rpc)
-                    .await
-                    .wrap_err("resident cancellation channel did not become ready")??;
+                cancel_deadline = Some(tokio::time::Instant::now() + CANCEL_SEND_TIMEOUT);
                 deadline.get_or_insert_with(|| tokio::time::Instant::now() + TERMINAL_DRAIN_TIMEOUT);
             }
+            result = &mut cancel_rpc, if cancel_sent && !cancel_completed => {
+                result.wrap_err("cannot request resident cancellation")?;
+                cancel_completed = true;
+                cancel_deadline = None;
+            }
+            _ = tokio::time::sleep_until(cancel_until), if cancel_deadline.is_some() => {
+                crate::bail_if_cancelled(cancellation).wrap_err("resident cancellation channel did not become ready")?;
+                bail!("resident cancellation channel did not become ready");
+            }
             _ = tokio::time::sleep_until(until), if deadline.is_some() => {
-                cancellation.bail_if_cancelled()?;
+                crate::bail_if_cancelled(cancellation)?;
                 if let Some(Err(error)) = result {
                     return Err(error.wrap_err("resident event stream did not close after the failed RPC"));
                 }
@@ -101,20 +111,21 @@ where
     }
 }
 
-pub(super) async fn generate_resident(
+pub(crate) async fn generate_resident(
     address: &str,
     request: GenerateRequest,
     cancellation: &CancellationToken,
     on_event: &mut impl FnMut(GenerateEvent) -> Result<()>,
+    on_log: &mut impl FnMut(&RemoteLogEvent) -> Result<()>,
 ) -> Result<GenerateResult> {
     crate::cli::serve::validate_local_address(address)?;
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let connection = tokio::select! {
         connection = vox::connect(address).channel_capacity(EVENT_CREDIT).connect_timeout(CONNECT_TIMEOUT) => {
             connection.wrap_err("cannot connect to resident local service; no cold fallback was attempted")?
         }
         _ = wait_cancelled(cancellation) => {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             unreachable!("cancelled token")
         }
     };
@@ -123,14 +134,43 @@ pub(super) async fn generate_resident(
             .await
             .wrap_err("resident service lane negotiation timed out")?
             .wrap_err("cannot open resident service lane")?;
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
+        if request.conversation.is_some() {
+            let version = tokio::select! {
+                version = tokio::time::timeout(CONNECT_TIMEOUT, client.conversation_version()) =>
+                    version.wrap_err("daemon conversation capability timed out")?
+                        .wrap_err("daemon does not support retained conversations; update and restart it")?,
+                _ = wait_cancelled(cancellation) => { crate::bail_if_cancelled(cancellation)?; unreachable!("cancelled") }
+            };
+            eyre::ensure!(version == 1, "daemon conversation version is unsupported; update and restart it");
+        }
         let (event_tx, event_rx) = vox::channel::<GenerateEvent>();
         let (cancel_tx, cancel_rx) = vox::channel::<()>();
+        let (logs_tx, logs_rx) = vox::channel::<teamy_llm_core::RemoteLogEvent>();
         let rpc = async {
-            client
-                .generate_cancellable(request, event_tx, cancel_rx)
-                .await
-                .map_err(|error| eyre::eyre!("resident generation failed: {error}"))
+            let reply = async {
+                client
+                    .generate_logged(
+                        teamy_llm_service::vox_api::GenerateDaemonRequest {
+                            request,
+                            log_filter: crate::logging::effective_filter(),
+                        },
+                        event_tx,
+                        cancel_rx,
+                        logs_tx,
+                    )
+                    .await
+                    .map_err(|error| eyre::eyre!("resident generation failed: {error}"))
+            };
+            // The outer token/event drain owns cancellation; this inner drain
+            // bounds either terminal RPC or diagnostic EOF arriving alone.
+            crate::cli::daemon_drain::drain_reply_and_logs(
+                reply,
+                crate::cli::daemon_client::receive_logs(logs_rx, on_log),
+                std::future::pending(),
+                &CancellationToken::new(),
+            )
+            .await
         };
         let cancel_rpc = async {
             cancel_tx

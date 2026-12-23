@@ -1,10 +1,10 @@
 //! Private child-process transport. Stdout carries bounded versioned NDJSON only.
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use eyre::{Result, WrapErr, ensure};
 use facet::Facet;
-use teamy_llm_core::GenerateRequest;
+use teamy_llm_core::{GenerateRequest, RemoteLogEvent};
 
 use crate::cli::decide::{DecideCli, DecisionDevice, DecisionProvider};
 
@@ -20,7 +20,7 @@ pub struct DecisionConfig {
     pub request: Option<String>,
     pub provider: DecisionProvider,
     pub model: Option<String>,
-    pub model_dir: String,
+    pub model_dir: Option<String>,
     pub device: DecisionDevice,
     pub runtime_library: Option<String>,
     pub question: Option<String>,
@@ -30,6 +30,10 @@ pub struct DecisionConfig {
     pub head_tokens: usize,
     pub allow_cpu_fallback: bool,
     pub profile_prefix: Option<String>,
+    #[facet(default)]
+    pub context_tokens: Option<u32>,
+    #[facet(default)]
+    pub strict: bool,
 }
 
 impl TryFrom<&DecideCli> for DecisionConfig {
@@ -40,33 +44,29 @@ impl TryFrom<&DecideCli> for DecisionConfig {
             !options.uses_text_input(),
             "interactive decision configuration cannot contain transient --prompt/--choice input"
         );
-        let model_dir = options
-            .model_dir
-            .as_deref()
-            .ok_or_else(|| eyre::eyre!("interactive decisions require an explicit model-dir"))?;
+        let remote = options.execution.endpoint()?.is_some();
+        ensure!(
+            remote || options.provider == DecisionProvider::Qwen || options.model_dir.is_some(),
+            "interactive decisions require an explicit model-dir"
+        );
         options.validate()?;
+        let configured = options.decision_config(remote)?;
         Ok(Self {
             request: options.request.clone(),
             provider: options.provider,
             model: options.model.clone(),
-            model_dir: path_string(model_dir, "model-dir")?,
+            model_dir: configured.model_dir,
             device: options.device,
-            runtime_library: options
-                .runtime_library
-                .as_deref()
-                .map(|path| path_string(path, "runtime-library"))
-                .transpose()?,
+            runtime_library: configured.runtime_library,
             question: options.question.clone(),
             repeat: options.repeat,
             include_encoding: options.include_encoding,
             max_tokens: options.max_tokens,
             head_tokens: options.head_tokens,
             allow_cpu_fallback: options.allow_cpu_fallback,
-            profile_prefix: options
-                .profile_prefix
-                .as_deref()
-                .map(|path| path_string(path, "profile-prefix"))
-                .transpose()?,
+            profile_prefix: configured.profile_prefix,
+            context_tokens: configured.context_tokens,
+            strict: configured.strict,
         })
     }
 }
@@ -74,13 +74,25 @@ impl TryFrom<&DecideCli> for DecisionConfig {
 impl DecisionConfig {
     /// Restore the CLI's qualified options without normalization or lossy paths.
     pub fn into_cli(self) -> Result<DecideCli> {
+        ensure!(
+            self.provider == DecisionProvider::Qwen || self.model_dir.is_some(),
+            "local interactive decisions require an explicit model-dir"
+        );
         let options = DecideCli {
+            command: None,
+            execution: Default::default(),
             request: self.request,
             prompt: None,
             choice: Vec::new(),
+            prompt_template: None,
+            choice_template: Vec::new(),
+            var: Vec::new(),
             provider: self.provider,
             model: self.model,
-            model_dir: Some(string_path(self.model_dir, "model-dir")?),
+            model_dir: self
+                .model_dir
+                .map(|path| string_path(path, "model-dir"))
+                .transpose()?,
             device: self.device,
             runtime_library: self
                 .runtime_library
@@ -96,21 +108,33 @@ impl DecisionConfig {
                 .profile_prefix
                 .map(|path| string_path(path, "profile-prefix"))
                 .transpose()?,
+            context_tokens: self.context_tokens,
+            strict: self.strict,
         };
         options.validate()?;
         Ok(options)
     }
-}
 
-fn path_string(path: &Path, field: &str) -> Result<String> {
-    let value = path
-        .to_str()
-        .ok_or_else(|| eyre::eyre!("interactive {field} must be a valid UTF-8 path"))?;
-    ensure!(
-        !value.contains('\0'),
-        "interactive {field} must not contain NUL"
-    );
-    Ok(value.into())
+    pub fn into_remote(self) -> Result<teamy_llm_service::decision::DecisionConfig> {
+        let config = teamy_llm_service::decision::DecisionConfig {
+            provider: self.provider,
+            model: self.model,
+            model_dir: self.model_dir,
+            device: self.device,
+            runtime_library: self.runtime_library,
+            question: self.question,
+            repeat: self.repeat,
+            include_encoding: self.include_encoding,
+            max_tokens: self.max_tokens,
+            head_tokens: self.head_tokens,
+            allow_cpu_fallback: self.allow_cpu_fallback,
+            profile_prefix: self.profile_prefix,
+            context_tokens: self.context_tokens,
+            strict: self.strict,
+        };
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 fn string_path(value: String, field: &str) -> Result<PathBuf> {
@@ -160,11 +184,20 @@ pub struct WorkerReply {
 #[facet(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WorkerEvent {
     Ready,
+    /// Reviewed startup category; never transports a raw error or model input.
+    StartupFailed {
+        kind: crate::runner_lock::RunnerLockError,
+    },
     Started {
         mode: String,
     },
     Token {
         text: String,
+    },
+    /// The outer reply ID belongs to this worker action; the inner source
+    /// request ID belongs to the daemon and is deliberately preserved.
+    DaemonLog {
+        event: RemoteLogEvent,
     },
     Completed {
         result_json: String,
@@ -209,10 +242,18 @@ impl WorkerReply {
             "unsupported worker reply version {}; expected {PROTOCOL_VERSION}",
             self.version
         );
-        if matches!(self.event, WorkerEvent::Ready) {
+        if matches!(
+            self.event,
+            WorkerEvent::Ready | WorkerEvent::StartupFailed { .. }
+        ) {
             ensure!(self.id == 0, "worker ready handshake requires ID zero");
         } else {
             ensure!(self.id != 0, "worker inference replies require nonzero IDs");
+        }
+        if let WorkerEvent::DaemonLog { event } = &self.event {
+            event
+                .validate()
+                .map_err(|message| eyre::eyre!("{message}"))?;
         }
         if let WorkerEvent::Completed { elapsed_ms, .. } = &self.event {
             ensure!(
@@ -327,29 +368,170 @@ mod tests {
     use std::io::{BufReader, Cursor};
     use teamy_llm_core::{ModelSelector, ThinkingMode};
 
+    #[test]
+    fn startup_failure_transports_only_typed_reviewed_categories() {
+        for kind in [
+            crate::runner_lock::RunnerLockError::Busy,
+            crate::runner_lock::RunnerLockError::Unavailable,
+        ] {
+            let mut reply = WorkerReply {
+                version: PROTOCOL_VERSION,
+                id: 0,
+                event: WorkerEvent::StartupFailed { kind },
+            };
+            let wire = encode_reply(&reply).unwrap();
+            assert_eq!(parse_reply(&wire).unwrap(), reply);
+            reply.id = 1;
+            assert!(encode_reply(&reply).is_err());
+            let wire = String::from_utf8(wire).unwrap();
+            let invalid = wire
+                .replace("Busy", "FAKE_SECRET")
+                .replace("Unavailable", "FAKE_SECRET");
+            assert!(parse_reply(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn typed_daemon_diagnostics_round_trip_and_validate_each_request_namespace() {
+        use teamy_llm_core::{RemoteLogField, RemoteLogKind, RemoteLogLevel, RemoteLogSpan};
+
+        let reply = WorkerReply {
+            version: PROTOCOL_VERSION,
+            id: 7,
+            event: WorkerEvent::DaemonLog {
+                event: RemoteLogEvent {
+                    version: 1,
+                    request_id: 93,
+                    timestamp_unix_ms: 42,
+                    level: RemoteLogLevel::Debug,
+                    kind: RemoteLogKind::SpanClose,
+                    target: "teamy_llm_service::fixture".into(),
+                    file: Some("source.rs".into()),
+                    line: Some(12),
+                    message: "café, \"quoted\", C:\\weights\nnext line".into(),
+                    fields: vec![RemoteLogField {
+                        key: "choice".into(),
+                        value: "日本語".into(),
+                    }],
+                    spans: vec![RemoteLogSpan {
+                        name: "daemon_request".into(),
+                        target: "teamy_llm_service".into(),
+                        file: Some("request_logs.rs".into()),
+                        line: Some(67),
+                        fields: Vec::new(),
+                    }],
+                    busy_ns: Some(50),
+                    idle_ns: Some(10),
+                    truncated: false,
+                    dropped_events: 0,
+                },
+            },
+        };
+        let wire = encode_reply(&reply).unwrap();
+        assert_eq!(wire.iter().filter(|byte| **byte == b'\n').count(), 1);
+        assert_eq!(parse_reply(&wire).unwrap(), reply);
+        assert!(wire.len() <= MAX_FRAME_BYTES + 1);
+
+        let mut invalid_outer = reply.clone();
+        invalid_outer.id = 0;
+        assert!(encode_reply(&invalid_outer).is_err());
+        let mut invalid_inner = reply.clone();
+        if let WorkerEvent::DaemonLog { event } = &mut invalid_inner.event {
+            event.request_id = 0;
+        }
+        assert!(encode_reply(&invalid_inner).is_err());
+        if let WorkerEvent::DaemonLog { event } = &mut invalid_inner.event {
+            event.request_id = 93;
+            event.message = "x".repeat(4 * 1024 + 1);
+        }
+        assert!(encode_reply(&invalid_inner).is_err());
+
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("\"request-id\":93"));
+        let invalid_peer = text.replace("\"request-id\":93", "\"request-id\":0");
+        assert!(parse_reply(invalid_peer.as_bytes()).is_err());
+    }
+
     fn prompt() -> WorkerCommand {
         WorkerCommand {
             version: 1,
             id: 7,
             command: WorkerAction::Prompt {
                 request: GenerateRequest {
+                    conversation: None,
                     selector: ModelSelector::managed("example-model"),
                     system_prompt: None,
                     user_prompt: "line one\nline two\r\n\"quoted\"".into(),
+                    user_content: None,
                     thinking_mode: ThinkingMode::Direct,
-                    max_new_tokens: 4,
+                    max_new_tokens: Some(4),
                     timeout_ms: None,
                     context_tokens: None,
+                    strict: false,
                 },
             },
         }
     }
 
+    #[test]
+    fn completed_conversation_roles_survive_worker_transport() {
+        let mut command = prompt();
+        let WorkerAction::Prompt { request } = &mut command.command else {
+            unreachable!()
+        };
+        request.conversation = Some(teamy_llm_core::GenerateConversation {
+            context_tokens: 8192,
+            messages: vec![
+                teamy_llm_core::ChatMessage {
+                    role: teamy_llm_core::ChatRole::User,
+                    text: "Remember cobalt".into(),
+                },
+                teamy_llm_core::ChatMessage {
+                    role: teamy_llm_core::ChatRole::Assistant,
+                    text: "Understood".into(),
+                },
+            ],
+        });
+        let encoded = encode_command(&command).unwrap();
+        let decoded = parse_command(&encoded).unwrap();
+        assert_eq!(decoded, command);
+    }
+
+    #[test]
+    fn generation_wire_defaults_to_unlimited_and_nonstrict_without_new_fields() {
+        let request: GenerateRequest = facet_json::from_str(
+            r#"{"selector":{"model":"fixture-model","model-dir":null},"system-prompt":null,"user-prompt":"question","timeout-ms":null}"#,
+        ).unwrap();
+        assert_eq!(request.max_new_tokens, None);
+        assert!(!request.strict);
+        assert_eq!(request.thinking_mode, ThinkingMode::Direct);
+    }
+
+    #[test]
+    fn unlimited_strict_generation_survives_the_worker_wire() {
+        let mut command = prompt();
+        let WorkerAction::Prompt { request } = &mut command.command else {
+            unreachable!();
+        };
+        request.max_new_tokens = None;
+        request.context_tokens = Some(300000);
+        request.strict = true;
+        assert_eq!(
+            parse_command(&encode_command(&command).unwrap()).unwrap(),
+            command
+        );
+    }
+
     fn decision_options(provider: DecisionProvider) -> DecideCli {
         DecideCli {
+            command: None,
+            execution: Default::default(),
             request: Some(r#"{"version":1}"#.into()),
             prompt: None,
             choice: Vec::new(),
+            prompt_template: None,
+            choice_template: Vec::new(),
+            var: Vec::new(),
             provider,
             model: Some("julia-1".into()),
             model_dir: Some(PathBuf::from(r"fixtures\Julia café 日本語")),
@@ -364,6 +546,8 @@ mod tests {
             allow_cpu_fallback: provider == DecisionProvider::Onnx,
             profile_prefix: (provider == DecisionProvider::Onnx)
                 .then(|| PathBuf::from(r"fixtures\profiles\café session")),
+            context_tokens: None,
+            strict: false,
         }
     }
 
@@ -372,7 +556,10 @@ mod tests {
         for provider in [DecisionProvider::Native, DecisionProvider::Onnx] {
             let options = decision_options(provider);
             let config = DecisionConfig::try_from(&options).unwrap();
-            assert_eq!(config.model_dir, r"fixtures\Julia café 日本語");
+            assert_eq!(
+                config.model_dir.as_deref(),
+                Some(r"fixtures\Julia café 日本語")
+            );
             let command = WorkerCommand {
                 version: PROTOCOL_VERSION,
                 id: 2,
@@ -395,6 +582,26 @@ mod tests {
             assert_eq!(request_json, "{\"text\":\"café 日本語\"}\n");
             assert_eq!(config.into_cli().unwrap(), options);
         }
+    }
+
+    #[test]
+    fn qwen_decision_transport_preserves_named_model_capacity_and_strict() {
+        let mut options = decision_options(DecisionProvider::Qwen);
+        options.include_encoding = false;
+        options.model = Some(teamy_llm_service::ORCA_MODEL_NAME.into());
+        options.model_dir = None;
+        options.context_tokens = Some(300000);
+        options.strict = true;
+        let config = DecisionConfig::try_from(&options).unwrap();
+        assert_eq!(config.provider, DecisionProvider::Qwen);
+        assert_eq!(config.model, options.model);
+        assert_eq!(config.context_tokens, Some(300000));
+        assert!(config.strict);
+        assert_eq!(config.clone().into_cli().unwrap(), options);
+        let remote = config.into_remote().unwrap();
+        assert_eq!(remote.provider, DecisionProvider::Qwen);
+        assert_eq!(remote.context_tokens, Some(300000));
+        assert!(remote.strict);
     }
 
     #[test]
@@ -459,6 +666,32 @@ mod tests {
         options.model_dir = None;
         let error = DecisionConfig::try_from(&options).unwrap_err();
         assert!(error.to_string().contains("explicit model-dir"));
+    }
+
+    #[test]
+    fn daemon_decision_transport_uses_server_registration_without_local_fallback() {
+        let mut options = decision_options(DecisionProvider::Native);
+        options.execution.daemon = Some(None);
+        options.model_dir = None;
+        let config = DecisionConfig::try_from(&options).unwrap();
+        assert!(config.model_dir.is_none());
+        assert!(config.clone().into_cli().is_err());
+        let command = WorkerCommand {
+            version: PROTOCOL_VERSION,
+            id: 4,
+            command: WorkerAction::Decide {
+                config,
+                request_json: "{}".into(),
+            },
+        };
+        let parsed = parse_command(&encode_command(&command).unwrap()).unwrap();
+        let WorkerAction::Decide { config, .. } = parsed.command else {
+            panic!("expected decision relay")
+        };
+        let remote = config.into_remote().unwrap();
+        assert!(remote.model_dir.is_none());
+        assert_eq!(remote.provider, DecisionProvider::Native);
+        assert_eq!(remote.model.as_deref(), Some("julia-1"));
     }
 
     #[test]

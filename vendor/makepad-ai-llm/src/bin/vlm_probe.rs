@@ -21,7 +21,10 @@ fn read_png(path: &str) -> (Vec<u8>, usize, usize) {
     decoder.decode_headers().expect("PNG headers");
     let info = decoder.info().expect("PNG header info");
     let (width, height) = (info.width, info.height);
-    let components = decoder.colorspace().expect("PNG colorspace").num_components();
+    let components = decoder
+        .colorspace()
+        .expect("PNG colorspace")
+        .num_components();
     assert!((1..=4).contains(&components), "unsupported PNG colorspace");
     let pixels = decoder.decode_raw().expect("PNG pixels");
     assert_eq!(pixels.len(), width * height * components);
@@ -140,12 +143,18 @@ fn main() {
     );
 
     let t2 = Instant::now();
-    let prefix_ids = session.vocab().tokenize(prefix, false, true).expect("tokenize prefix");
+    let prefix_ids = session
+        .vocab()
+        .tokenize(prefix, false, true)
+        .expect("tokenize prefix");
     session.append_tokens(&prefix_ids).expect("prefill prefix");
     session
         .append_image_embeddings(&embeddings, prepared.tokens_w(), prepared.tokens_h())
         .expect("prefill image");
-    let suffix_ids = session.vocab().tokenize(&suffix, false, true).expect("tokenize suffix");
+    let suffix_ids = session
+        .vocab()
+        .tokenize(&suffix, false, true)
+        .expect("tokenize suffix");
     session.append_tokens(&suffix_ids).expect("prefill suffix");
     eprintln!(
         "prefill: {} tokens ({} image) in {:.2}s",

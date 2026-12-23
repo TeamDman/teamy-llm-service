@@ -19,6 +19,7 @@ humantime.workspace = true
 memmap2.workspace = true
 reqwest.workspace = true
 safetensors.workspace = true
+sha2.workspace = true
 teamy-cancellation.workspace = true
 teamy_llm_core.workspace = true
 tokio.workspace = true

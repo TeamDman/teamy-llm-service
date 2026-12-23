@@ -27,11 +27,11 @@ pub struct HumanWriter {
     router: Arc<OutputRouter>,
 }
 
-/// A bounded snapshot of records captured while a terminal lease was active.
+/// A bounded batch of records captured while a terminal lease was active.
 ///
 /// `dropped` counts evicted records and records lost wholly or partly because
-/// of a size limit. The count saturates instead of overflowing. Snapshotting
-/// does not consume history or write to the terminal.
+/// of a size limit. The count saturates instead of overflowing. The active
+/// owner drains records once and decides when to print them.
 #[derive(Clone, Debug, Default)]
 pub struct LogSnapshot {
     pub records: Vec<String>,
@@ -43,12 +43,6 @@ pub fn human_writer() -> HumanWriter {
     HumanWriter {
         router: global_router().clone(),
     }
-}
-
-/// Inspect bounded human-log history. Render its strings as data using
-/// [`sanitize_for_terminal_display`], rather than replaying terminal escapes.
-pub fn snapshot_logs() -> LogSnapshot {
-    global_router().snapshot()
 }
 
 /// Report delivery or ownership failures before a command returns success.
@@ -76,7 +70,7 @@ fn global_router() -> &'static Arc<OutputRouter> {
     })
 }
 
-/// Exclusive ownership of the current terminal screen.
+/// Exclusive ownership of terminal writes while the line editor is active.
 #[must_use = "retain the lease until the terminal has been restored"]
 pub struct TerminalLease {
     router: Arc<OutputRouter>,
@@ -113,6 +107,20 @@ impl TerminalLease {
             id,
             released: false,
         })
+    }
+
+    /// Consume pending human records while retaining exclusive terminal ownership.
+    pub(super) fn take_logs(&self) -> Result<LogSnapshot> {
+        let mut state = self.router.lock_state();
+        state.check_health()?;
+        match state.mode {
+            Mode::Active(id) if id == self.id => {}
+            _ => bail!("terminal log drain requires the active lease"),
+        }
+        let records = state.records.drain(..).collect();
+        state.retained_bytes = 0;
+        let dropped = std::mem::take(&mut state.dropped);
+        Ok(LogSnapshot { records, dropped })
     }
 
     /// Resume normal human output after raw mode, screen and cursor restoration.
@@ -293,6 +301,7 @@ impl OutputRouter {
         self.lock_state().check_health()
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> LogSnapshot {
         let state = self.lock_state();
         LogSnapshot {
@@ -358,6 +367,25 @@ fn is_bidi_control(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_prompt_drains_records_once_without_releasing_ownership() {
+        let (writer, sink) = isolated(generous_limits());
+        let lease = TerminalLease::acquire_from(writer.router.clone()).unwrap();
+        {
+            let mut record = writer.make_writer();
+            record.write_all(b"INFO loading\n").unwrap();
+        }
+        assert!(sink.lock().unwrap().is_empty());
+        assert_eq!(lease.take_logs().unwrap().records, ["INFO loading\n"]);
+        assert!(lease.take_logs().unwrap().records.is_empty());
+        lease.release().unwrap();
+        {
+            let mut record = writer.make_writer();
+            record.write_all(b"INFO done\n").unwrap();
+        }
+        assert_eq!(*sink.lock().unwrap(), b"INFO done\n");
+    }
 
     #[derive(Clone)]
     struct CapturedSink(Arc<Mutex<Vec<u8>>>);

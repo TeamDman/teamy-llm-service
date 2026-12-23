@@ -339,10 +339,134 @@ pub struct BurnTextContinuationScore {
 
 #[derive(Clone, Debug)]
 pub struct BurnTextGenerationOptions {
+    /// `usize::MAX` is the compatibility representation of an omitted output limit.
     pub max_new_tokens: usize,
     pub generation_timeout: Option<Duration>,
     /// Cooperatively stops loading and generation when cancellation is requested.
     pub cancellation_token: Option<CancellationToken>,
+    /// Reject use beyond the source model's declared trained context.
+    pub strict: bool,
+}
+
+#[derive(Facet)]
+struct BurnGenerationSourceConfig {
+    #[facet(default)]
+    max_position_embeddings: Option<usize>,
+    #[facet(default)]
+    text_config: Option<BurnGenerationTextConfig>,
+}
+
+#[derive(Facet)]
+struct BurnGenerationTextConfig {
+    #[facet(default)]
+    max_position_embeddings: Option<usize>,
+}
+
+fn burn_trained_context_tokens(artifacts: &LlmModelArtifacts) -> eyre::Result<Option<usize>> {
+    let source = std::fs::read_to_string(&artifacts.hf_config_path)
+        .wrap_err("Cannot read Burn model context metadata")?;
+    let config: BurnGenerationSourceConfig =
+        facet_json::from_str(&source).wrap_err("Invalid Burn model context metadata")?;
+    let trained = config
+        .text_config
+        .and_then(|text| text.max_position_embeddings)
+        .or(config.max_position_embeddings);
+    ensure!(
+        trained != Some(0),
+        "Burn model declares zero trained context positions"
+    );
+    Ok(trained)
+}
+
+fn check_burn_context_budget(
+    trained: Option<usize>,
+    prompt_count: usize,
+    max_new_tokens: Option<usize>,
+    strict: bool,
+) -> eyre::Result<bool> {
+    let Some(trained) = trained else {
+        return Ok(false);
+    };
+    let exceeds = prompt_count > trained
+        || max_new_tokens.is_some_and(|count| count > trained.saturating_sub(prompt_count));
+    ensure!(
+        !strict || !exceeds,
+        "Burn request exceeds the model's {trained}-token trained context (prompt {prompt_count}, output limit {max_new_tokens:?}); reduce the request or omit --strict to extrapolate"
+    );
+    Ok(exceeds)
+}
+
+/// Check trained context before loading numerical artifacts. No output limit is invented.
+///
+/// # Errors
+/// Returns an error for invalid source metadata or a strict request exceeding trained context.
+pub fn validate_burn_generation_request(
+    artifacts: &LlmModelArtifacts,
+    prompt_count: usize,
+    max_new_tokens: Option<usize>,
+    strict: bool,
+) -> eyre::Result<()> {
+    check_burn_context_budget(
+        burn_trained_context_tokens(artifacts)?,
+        prompt_count,
+        max_new_tokens,
+        strict,
+    )?;
+    Ok(())
+}
+
+struct BurnGenerationContextGuard {
+    trained: Option<usize>,
+    prompt_count: usize,
+    strict: bool,
+    warned: bool,
+}
+
+impl BurnGenerationContextGuard {
+    fn new(
+        artifacts: &LlmModelArtifacts,
+        prompt_count: usize,
+        options: &BurnTextGenerationOptions,
+    ) -> eyre::Result<Self> {
+        let trained = burn_trained_context_tokens(artifacts)?;
+        let max_new_tokens =
+            (options.max_new_tokens != usize::MAX).then_some(options.max_new_tokens);
+        let warned =
+            check_burn_context_budget(trained, prompt_count, max_new_tokens, options.strict)?;
+        if warned {
+            tracing::warn!(trained_context_tokens = ?trained, prompt_tokens = prompt_count,
+                max_new_tokens = ?max_new_tokens,
+                "Burn request exceeds trained context; continuing with best-effort positional extrapolation and growing host KV state");
+        }
+        Ok(Self {
+            trained,
+            prompt_count,
+            strict: options.strict,
+            warned,
+        })
+    }
+
+    fn before_next_token(&mut self, generated_count: usize) -> eyre::Result<()> {
+        let output_count = generated_count.checked_add(1).ok_or_else(|| {
+            eyre::eyre!("Burn generated token count exceeds addressable positions")
+        })?;
+        self.prompt_count
+            .checked_add(output_count)
+            .ok_or_else(|| eyre::eyre!("Burn sequence exceeds addressable positions"))?;
+        if check_burn_context_budget(
+            self.trained,
+            self.prompt_count,
+            Some(output_count),
+            self.strict,
+        )? && !self.warned
+        {
+            tracing::warn!(trained_context_tokens = ?self.trained,
+                prompt_tokens = self.prompt_count, generated_tokens = generated_count,
+                "Burn generation crossed trained context; continuing with best-effort positional extrapolation and growing host KV state");
+            self.warned = true;
+        }
+        Ok(())
+    }
 }
 
 pub trait GenerationEventSink {
@@ -1484,9 +1608,20 @@ impl<B: Backend> Qwen35TextRuntime<B> {
             self.manifest.num_key_value_heads,
         )?;
 
+        let next_token_count = decode_state.token_count.checked_add(1).ok_or_else(|| {
+            eyre::eyre!("Burn attention token count exceeds addressable positions")
+        })?;
+        decode_state
+            .key_cache
+            .try_reserve(key_values.len())
+            .wrap_err("Cannot grow Burn host key cache; insufficient addressable host memory")?;
+        decode_state
+            .value_cache
+            .try_reserve(value_values.len())
+            .wrap_err("Cannot grow Burn host value cache; insufficient addressable host memory")?;
         decode_state.key_cache.extend_from_slice(&key_values);
         decode_state.value_cache.extend_from_slice(&value_values);
-        decode_state.token_count += 1;
+        decode_state.token_count = next_token_count;
 
         let scale = (head_dim as f32).powf(-0.5);
         let mut attention_output = vec![0.0_f32; self.manifest.hidden_size];
@@ -1495,7 +1630,12 @@ impl<B: Backend> Qwen35TextRuntime<B> {
             let query_base = head * head_dim;
             let query_slice = &query_values[query_base..query_base + head_dim];
             let key_value_head = head / repeat_factor;
-            let mut scores = Vec::with_capacity(decode_state.token_count);
+            let mut scores = Vec::new();
+            scores
+                .try_reserve_exact(decode_state.token_count)
+                .wrap_err(
+                    "Cannot allocate Burn attention scores; insufficient addressable host memory",
+                )?;
             for token_index in 0..decode_state.token_count {
                 let key_base =
                     (token_index * self.manifest.num_key_value_heads + key_value_head) * head_dim;
@@ -2792,6 +2932,14 @@ fn hidden_activation_kind(hidden_act: &str) -> eyre::Result<HiddenActivationKind
 
 impl fmt::Display for GenerationTimeoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.max_new_tokens == usize::MAX {
+            return write!(
+                f,
+                "Burn text generation timed out after {} while producing {} tokens without an output-token limit",
+                humantime::format_duration(self.elapsed),
+                self.generated_token_count
+            );
+        }
         write!(
             f,
             "Burn text generation timed out after {} while producing {} of {} requested tokens",
@@ -2815,7 +2963,7 @@ impl std::error::Error for GenerationCancelledError {}
 #[derive(Clone, Debug)]
 struct GenerationDeadlineContext {
     started_at: Instant,
-    timeout: Duration,
+    timeout: Option<Duration>,
     generated_token_count: usize,
     max_new_tokens: usize,
     cancellation_token: Option<CancellationToken>,
@@ -2847,9 +2995,9 @@ impl GenerationDeadline {
     }
 
     fn enter_scope(&self, max_new_tokens: usize) -> GenerationDeadlineScope {
-        let next = self.timeout.map(|timeout| GenerationDeadlineContext {
+        let next = Some(GenerationDeadlineContext {
             started_at: self.started_at,
-            timeout,
+            timeout: self.timeout,
             generated_token_count: 0,
             max_new_tokens,
             cancellation_token: self.cancellation_token.clone(),
@@ -2864,13 +3012,10 @@ impl GenerationDeadline {
     }
 
     fn update_progress(&self, generated_token_count: usize, max_new_tokens: usize) {
-        let Some(timeout) = self.timeout else {
-            return;
-        };
         GENERATION_DEADLINE_CONTEXT.with(|context| {
             *context.borrow_mut() = Some(GenerationDeadlineContext {
                 started_at: self.started_at,
-                timeout,
+                timeout: self.timeout,
                 generated_token_count,
                 max_new_tokens,
                 cancellation_token: self.cancellation_token.clone(),
@@ -2900,8 +3045,11 @@ impl GenerationDeadline {
             return Ok(());
         };
         check_generation_cancellation(context.cancellation_token.as_ref())?;
+        let Some(timeout) = context.timeout else {
+            return Ok(());
+        };
         let elapsed = context.started_at.elapsed();
-        if elapsed <= context.timeout {
+        if elapsed <= timeout {
             return Ok(());
         }
         Err(eyre::Report::new(GenerationTimeoutError {
@@ -4371,6 +4519,8 @@ fn generate_with_burn_text_runtime_on_device<B: Backend>(
         options.cancellation_token.clone(),
     );
     let _deadline_scope = deadline.enter_scope(options.max_new_tokens);
+    let mut context_guard =
+        BurnGenerationContextGuard::new(artifacts, prompt_token_ids.len(), options)?;
     let runtime = load_qwen35_runtime_with_log::<B>(artifacts, device, backend_label)?;
     let tokenizer =
         tokenizers::Tokenizer::from_file(&artifacts.tokenizer_path).map_err(|error| {
@@ -4393,6 +4543,7 @@ fn generate_with_burn_text_runtime_on_device<B: Backend>(
     let mut generated_token_ids = Vec::new();
     let mut emitted_text_len = 0_usize;
     for token_index in 0..options.max_new_tokens {
+        context_guard.before_next_token(generated_token_ids.len())?;
         deadline.update_progress(generated_token_ids.len(), options.max_new_tokens);
         deadline.check(generated_token_ids.len(), options.max_new_tokens)?;
         trace_burn_text_runtime(&format!(
@@ -4413,6 +4564,9 @@ fn generate_with_burn_text_runtime_on_device<B: Backend>(
         trace_burn_text_runtime("decoder stack complete; scanning lm_head");
         let next_token_id = runtime.greedy_next_token(hidden_states)?;
         trace_burn_text_runtime(&format!("selected token id {next_token_id}"));
+        generated_token_ids.try_reserve(1).wrap_err(
+            "Cannot grow Burn generated token history; insufficient addressable host memory",
+        )?;
         generated_token_ids.push(next_token_id);
         emit_generated_token(
             &tokenizer,
@@ -4421,6 +4575,9 @@ fn generate_with_burn_text_runtime_on_device<B: Backend>(
             token_sink,
         )?;
         deadline.update_progress(generated_token_ids.len(), options.max_new_tokens);
+        all_token_ids
+            .try_reserve(1)
+            .wrap_err("Cannot grow Burn prompt history; insufficient addressable host memory")?;
         all_token_ids.push(next_token_id);
         deadline.check(generated_token_ids.len(), options.max_new_tokens)?;
         if eos_token_id.is_some_and(|eos_token_id| eos_token_id == next_token_id) {
@@ -4466,6 +4623,8 @@ fn generate_with_incremental_burn_text_runtime_on_device<B: Backend>(
         options.cancellation_token.clone(),
     );
     let _deadline_scope = deadline.enter_scope(options.max_new_tokens);
+    let mut context_guard =
+        BurnGenerationContextGuard::new(artifacts, prompt_token_ids.len(), options)?;
     ensure!(
         !prompt_token_ids.is_empty(),
         "Burn text incremental runtime expected at least one prompt token"
@@ -4501,6 +4660,7 @@ fn generate_with_incremental_burn_text_runtime_on_device<B: Backend>(
     let mut generated_token_ids = Vec::new();
     let mut emitted_text_len = 0_usize;
     for token_index in 0..options.max_new_tokens {
+        context_guard.before_next_token(generated_token_ids.len())?;
         deadline.update_progress(generated_token_ids.len(), options.max_new_tokens);
         deadline.check(generated_token_ids.len(), options.max_new_tokens)?;
         trace_burn_text_runtime(&format!(
@@ -4510,6 +4670,9 @@ fn generate_with_incremental_burn_text_runtime_on_device<B: Backend>(
         ));
         let next_token_id = runtime.greedy_next_token_from_hidden(&last_hidden)?;
         trace_burn_text_runtime(&format!("incremental selected token id {next_token_id}"));
+        generated_token_ids.try_reserve(1).wrap_err(
+            "Cannot grow Burn generated token history; insufficient addressable host memory",
+        )?;
         generated_token_ids.push(next_token_id);
         emit_generated_token(
             &tokenizer,
@@ -4586,6 +4749,8 @@ fn generate_with_hybrid_burn_text_runtime_with_runtime<B: Backend>(
         options.cancellation_token.clone(),
     );
     let _deadline_scope = deadline.enter_scope(options.max_new_tokens);
+    let mut context_guard =
+        BurnGenerationContextGuard::new(artifacts, prompt_token_ids.len(), options)?;
     if options.max_new_tokens == 0 {
         log_generation_complete(backend_label, 0, generation_started_at);
         return Ok(BurnTextGenerationReport {
@@ -4625,6 +4790,7 @@ fn generate_with_hybrid_burn_text_runtime_with_runtime<B: Backend>(
     };
     trace_burn_text_runtime("hybrid decoder stack complete; scanning lm_head");
     let first_token_id = {
+        context_guard.before_next_token(0)?;
         let _span = tracing::info_span!("llm_first_token_projection").entered();
         runtime.greedy_next_token(hidden_states)?
     };
@@ -4666,6 +4832,7 @@ fn generate_with_hybrid_burn_text_runtime_with_runtime<B: Backend>(
     let _decode_span =
         tracing::info_span!("llm_decode", max_new_tokens = options.max_new_tokens).entered();
     for token_index in 1..options.max_new_tokens {
+        context_guard.before_next_token(generated_token_ids.len())?;
         deadline.update_progress(generated_token_ids.len(), options.max_new_tokens);
         deadline.check(generated_token_ids.len(), options.max_new_tokens)?;
         trace_burn_text_runtime(&format!(
@@ -4675,6 +4842,9 @@ fn generate_with_hybrid_burn_text_runtime_with_runtime<B: Backend>(
         ));
         let next_token_id = runtime.greedy_next_token_from_hidden_state_tensor(last_hidden)?;
         trace_burn_text_runtime(&format!("hybrid selected token id {next_token_id}"));
+        generated_token_ids.try_reserve(1).wrap_err(
+            "Cannot grow Burn generated token history; insufficient addressable host memory",
+        )?;
         generated_token_ids.push(next_token_id);
         emit_generated_token(
             &tokenizer,
@@ -6359,6 +6529,58 @@ mod tests {
             .expect_err("cancelled token should stop generation");
 
         assert!(is_generation_cancelled_error(&error));
+    }
+
+    #[test]
+    fn layer_cancellation_works_without_a_generation_timeout() {
+        let cancellation = CancellationToken::new();
+        let deadline = super::GenerationDeadline::new(None, Some(cancellation.clone()));
+        let _scope = deadline.enter_scope(usize::MAX);
+        super::GenerationDeadline::check_current().unwrap();
+        cancellation.request_cancel("cancel during unlimited prefill");
+        let error = super::GenerationDeadline::check_current().unwrap_err();
+        assert!(is_generation_cancelled_error(&error));
+        deadline.update_progress(1, usize::MAX);
+        assert!(super::GenerationDeadline::check_current().is_err());
+    }
+
+    #[test]
+    fn trained_context_is_quality_metadata_and_strict_is_explicit() {
+        assert!(!super::check_burn_context_budget(Some(8), 4, Some(4), true).unwrap());
+        assert!(super::check_burn_context_budget(Some(8), 4, Some(5), true).is_err());
+        assert!(super::check_burn_context_budget(Some(8), 4, Some(usize::MAX), false).unwrap());
+        assert!(!super::check_burn_context_budget(Some(8), 4, None, true).unwrap());
+        assert!(!super::check_burn_context_budget(None, 4, Some(usize::MAX), true).unwrap());
+        let mut strict = super::BurnGenerationContextGuard {
+            trained: Some(8),
+            prompt_count: 4,
+            strict: true,
+            warned: false,
+        };
+        strict.before_next_token(3).unwrap();
+        assert!(strict.before_next_token(4).is_err());
+        let mut best_effort = super::BurnGenerationContextGuard {
+            trained: Some(8),
+            prompt_count: 4,
+            strict: false,
+            warned: false,
+        };
+        best_effort.before_next_token(4).unwrap();
+        assert!(best_effort.warned);
+        best_effort.before_next_token(100).unwrap();
+        assert!(best_effort.before_next_token(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn unlimited_timeout_diagnostics_do_not_claim_a_numeric_output_limit() {
+        let error = super::GenerationTimeoutError {
+            elapsed: std::time::Duration::from_secs(1),
+            generated_token_count: 4,
+            max_new_tokens: usize::MAX,
+        };
+        let text = error.to_string();
+        assert!(text.contains("without an output-token limit"));
+        assert!(!text.contains(&usize::MAX.to_string()));
     }
 
     #[test]

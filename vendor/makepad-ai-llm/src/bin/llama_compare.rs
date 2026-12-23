@@ -5,15 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use makepad_ai_loader::quant::{bf16_to_f32, f16_to_f32, f32_to_f16, get_rows_ggml_bytes_cpu};
 use makepad_ai_llm::metal_compiled::{
     prepare_graph, MetalContextBuffers, MetalGraphSession, MetalGraphTensorWrite,
 };
-use makepad_ai_llm::{
-    ggml_row_size_for_type, BufferUsage, Context, Graph, InitParams, Prec, Tensor, TensorId,
-    TensorLayout, TensorType, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE,
-};
-use makepad_ai_metal::{BufferStorageMode, MetalBuffer, MetalRuntime};
 use makepad_ai_llm::{
     allocate_hybrid_shared_cache_tensors, build_delta_net_recurrent_decode_graph,
     build_hybrid_decode_graph_with_outputs, build_moe_ffn_graph, compile_attention_block_metal,
@@ -21,8 +15,7 @@ use makepad_ai_llm::{
     compile_hybrid_decode_metal_with_shared_runtime_and_state_and_outputs_and_attention_key_count,
     create_metal_context_buffer_with_runtime, execute_attention_block_graph_metal_cached,
     execute_attention_decode_graph_metal_cached,
-    execute_delta_net_recurrent_decode_graph_metal_cached,
-    prepare_attention_block_graph,
+    execute_delta_net_recurrent_decode_graph_metal_cached, prepare_attention_block_graph,
     prepare_attention_decode_graph_with_key_count, qwen35_attention_block_layout,
     qwen35_attention_block_spec, qwen35_attention_decode_spec,
     qwen35_delta_net_recurrent_decode_spec, qwen35_first_attention_block_spec,
@@ -37,6 +30,12 @@ use makepad_ai_llm::{
     LlamaSessionConfig, LlamaVocab, LoadedGgufWeights, LogitsProbeInput, ProbeInputKind,
     Qwen35MoeLayerKind,
 };
+use makepad_ai_llm::{
+    ggml_row_size_for_type, BufferUsage, Context, Graph, InitParams, Prec, Tensor, TensorId,
+    TensorLayout, TensorType, GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE,
+};
+use makepad_ai_loader::quant::{bf16_to_f32, f16_to_f32, f32_to_f16, get_rows_ggml_bytes_cpu};
+use makepad_ai_metal::{BufferStorageMode, MetalBuffer, MetalRuntime};
 
 const DEFAULT_PROMPT: &str = "The capital of France is";
 const DEFAULT_TOP_K: usize = 10;

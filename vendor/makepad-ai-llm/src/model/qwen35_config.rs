@@ -302,8 +302,7 @@ mod tests {
         ] {
             let msg = format_err(parse_qwen35(65, Some(value)).unwrap_err());
             assert!(
-                msg.contains(NEXTN_PREDICT_LAYERS_KEY)
-                    && msg.contains("outside the u32 range"),
+                msg.contains(NEXTN_PREDICT_LAYERS_KEY) && msg.contains("outside the u32 range"),
                 "{msg}"
             );
         }

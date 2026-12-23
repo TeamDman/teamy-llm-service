@@ -7,9 +7,9 @@
 
 use makepad_ai_llm::TensorType;
 use makepad_ai_llm::{
-    compile_delta_net_recurrent_decode_metal,
-    qwen35_delta_net_recurrent_decode_spec, qwen35_recurrent_block_layout, LlamaModel,
-    LlamaSession, LlamaSessionConfig, LlamaVocab, LogitsProbeInput,
+    compile_delta_net_recurrent_decode_metal, qwen35_delta_net_recurrent_decode_spec,
+    qwen35_recurrent_block_layout, LlamaModel, LlamaSession, LlamaSessionConfig, LlamaVocab,
+    LogitsProbeInput,
 };
 
 /// Tensors tapped per execution, in dataflow order. `per_token` is the value
@@ -36,8 +36,9 @@ fn dn_block_probe(model: &LlamaModel, vocab: &LlamaVocab, n_tokens: usize) {
     const EXTRA: usize = 512 << 20;
 
     let layout = qwen35_recurrent_block_layout(model, 0).expect("layout");
-    let spec = qwen35_delta_net_recurrent_decode_spec(model, 0, 1, TensorType::F32, TensorType::F32)
-        .expect("spec");
+    let spec =
+        qwen35_delta_net_recurrent_decode_spec(model, 0, 1, TensorType::F32, TensorType::F32)
+            .expect("spec");
 
     let tap_ids = |loaded: &makepad_ai_llm::LoadedGgufWeights| -> Vec<(usize, &'static str)> {
         DN_TAPS
@@ -90,9 +91,7 @@ fn dn_block_probe(model: &LlamaModel, vocab: &LlamaVocab, n_tokens: usize) {
         );
         eprintln!(
             "  conv_output range: [{}..{}] ({} bytes)",
-            conv_range.0,
-            conv_range.1,
-            conv_binding.size_bytes
+            conv_range.0, conv_range.1, conv_binding.size_bytes
         );
         let mut conv_seen = false;
         for (order, node) in graph.nodes.iter().enumerate() {
@@ -244,7 +243,8 @@ fn dn_block_probe(model: &LlamaModel, vocab: &LlamaVocab, n_tokens: usize) {
             let mut sum = 0.0;
             for k in 0..4 {
                 sum += window(token as isize + k + t_off, channel as isize + c_off)
-                    * weights[(channel as isize + c_off).rem_euclid(8192) as usize * 4 + k as usize];
+                    * weights
+                        [(channel as isize + c_off).rem_euclid(8192) as usize * 4 + k as usize];
             }
             silu(sum)
         };
@@ -270,9 +270,10 @@ fn top5(logits: &[f32]) -> Vec<(usize, f32)> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let model_path = args.get(1).cloned().unwrap_or_else(|| {
-        "local/models/Qwen3.5-4B-Q5_K_M.gguf".to_string()
-    });
+    let model_path = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "local/models/Qwen3.5-4B-Q5_K_M.gguf".to_string());
     let mut n_tokens = 8usize;
     let mut batches = vec![1usize, 2, 3, 4, 8];
     let mut iter = args.iter().skip(2);
@@ -300,8 +301,8 @@ fn main() {
     if dn_mode {
         return dn_block_probe(&model, &vocab, n_tokens);
     }
-    let long_prompt = "The quick brown fox jumps over the lazy dog while seventeen zebras watch. "
-        .repeat(12);
+    let long_prompt =
+        "The quick brown fox jumps over the lazy dog while seventeen zebras watch. ".repeat(12);
     let mut token_ids = vocab.tokenize(&long_prompt, true, true).expect("tokenize");
     token_ids.truncate(n_tokens);
     eprintln!("prompt tokens: {}", token_ids.len());

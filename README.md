@@ -7,12 +7,13 @@ V1 exposes Facet-serializable request/response/event models, extracts the Teamy-
 ## Workspace
 
 - `teamy_llm_core`: shared service types.
+- `teamy_llm_prompt`: bounded Liquid rendering into ordered text and local-image parts, without file reads.
 - `teamy_llm_burn_qwen35`: Teamy-Studio Burn Qwen3.5 backend extraction and Python reference/export harness.
 - `teamy_llm_julia_common`: shared publisher-compatible Julia encoding and qualification fixtures.
 - `teamy_llm_burn_julia` and `teamy_llm_onnx_julia`: native and ONNX finite-choice providers.
 - `teamy_llm_makepad_gguf`: resident quantized CUDA generation with pinned weight and prompt-token checks.
 - `teamy_llm_service`: in-process service facade, model registry/cache, serialized per-model generation, and optional Vox trait/API.
-- `teamy_llm_cli`: typed Figue commands, model preferences, batch inference and resident Ratatui sessions.
+- `teamy_llm_cli`: typed Figue commands, model preferences, batch inference and resident scrollback chat sessions.
 
 The workspace pins `facet`, `figue`, and `vox` to TeamDman/facet revision
 `d0c3140ec6683f80249d50d74fa073911e0dfeb9`. The CLI follows the typed command and
@@ -39,16 +40,16 @@ cargo test --offline --locked -p teamy_llm_core
 
 Julia-1's declared profile is text-only with 2 to 20 choices. The core module is independent
 of model execution. The local `teamy-llm decide` command connects it to native Burn and ONNX
-adapters; it does not add a service RPC or image interpretation. Both adapters have passed
+adapters; `--daemon` also invokes those providers through the typed resident service RPC. It does not add Julia image interpretation. Both adapters have passed
 six independent publisher-reference cases with exact encoding/order and fixed numerical tolerances.
 This validates the tested cases, rather than establishing calibration or full-context performance.
 
 ## Real decision models
 
 Supply text with `--prompt` and repeat `--choice` for each of 2–20 answers. The typed
-`choice: Vec<String>` preserves input order, and stdout contains one full-precision
-probability per choice in that order. Julia-1, native inference and CUDA are the text
-interface defaults. Add `--output-format json` for the complete versioned result.
+`choice: Vec<String>` preserves input order. The default report shows choice labels, normalized
+percentages and a histogram. Text remains the default when redirected; ANSI styling is
+terminal-only. Julia-1, native inference and CUDA are the text interface defaults. Add `--output-format json` for the complete versioned result.
 
 ```powershell
 teamy-llm decide --help
@@ -101,8 +102,9 @@ for tracing boundaries and the distinction from Tracy capture through `teamy-pro
 
 The new `qwen3.8-27b-uncensored-q4-k-m` model uses Makepad's native CUDA GGUF executor, with
 resident quantized weights and independent Hugging Face token-ID verification before prefill.
-The existing Qwopus Burn model and configured default are retained. This slice supports text
-prompts; it does not implement vision or tool calls for the new model.
+The existing Qwopus Burn model and configured default are retained. Text generation remains
+supported; the newer local Liquid/vision implementation below passed small-fixture CUDA checks.
+Tool calls are not implemented for the new model.
 The Orca session defaults to an 8,192-token context shared by the formatted prompt and requested
 output. `--context-tokens` accepts 128 to 32,768 for this provider. It does not change the legacy
 Burn model's context. The service rejects a request when the formatted prompt token count plus
@@ -114,7 +116,7 @@ Omitting explicit model selection warns with commands to inspect the default and
 ```powershell
 teamy-llm model list
 teamy-llm prompt --model qwen3.8-27b-uncensored-q4-k-m --no-thinking --max-new-tokens 64 'Why is the sky blue?'
-teamy-llm benchmark --model qwen3.8-27b-uncensored-q4-k-m --no-thinking --repeat 3 --max-new-tokens 32 --log-level debug --log-file '<capture.ndjson>'
+teamy-llm doctor benchmark --model qwen3.8-27b-uncensored-q4-k-m --no-thinking --repeat 3 --max-new-tokens 32 --log-level debug --log-file '<capture.ndjson>'
 ```
 
 Use a solitary `-` prompt to read UTF-8 text from stdin, up to 2 MiB. The CLI preserves input
@@ -125,6 +127,96 @@ not consume stdin. The byte limit is separate from the model's token capacity:
 Get-Content ./prompt.txt -Raw -Encoding utf8 | teamy-llm prompt `
   --model qwen3.8-27b-uncensored-q4-k-m --context-tokens 8192 --max-new-tokens 64 -
 ```
+
+### Render prompts with local images
+
+Opt into Liquid explicitly and place the image path directly in the template:
+
+```powershell
+teamy-llm prompt --model qwen3.8-27b-uncensored-q4-k-m `
+  --template 'Describe this image: {% image "images/example.png" %}' --max-new-tokens 128
+teamy-llm prompt --template 'Compare {% image "before.png" %} with {% image "after.png" %}' `
+  --render-only --output-format json
+teamy-llm prompt --model qwen3.8-27b-uncensored-q4-k-m `
+  --template-file ./prompts/compare.liquid --var 'question=What changed?'
+```
+
+`--template-file -` reads a UTF-8 template from stdin. Choose one of positional text,
+`--template`, or `--template-file`; ordinary prompts remain literal text. Repeat `--var`
+for string-valued `name=value` inputs. Interpolated values are not parsed again.
+
+The [typed renderer](crates/teamy_llm_prompt/README.md) completes the entire render before
+image acquisition. `--render-only` returns versioned ordered text/image parts without opening
+image paths or loading a model. Paths in skipped branches are not acquired. Relative paths
+resolve from the invocation's current directory, including saved templates stored elsewhere.
+
+PNG/JPEG requests allow 4 image occurrences, 8 MiB per compressed image, 16 MiB compressed
+total, decoded dimensions from 2 through 4,096 pixels and 64 MiB combined RGB storage.
+Vision requires the matching pinned `mmproj-Qwen3.8-27B-Uncensored-f16.gguf`; acquire it
+separately with `teamy-llm model prepare qwen3.8-27b-uncensored-q4-k-m --with-mmproj`.
+Prompting never downloads it implicitly. Projected vision vectors enter the language sequence
+at each tag's position, with Qwen spatial M-RoPE and context accounting. The filename is not
+sent as model text. Julia's decision command remains text-only.
+
+The pinned projector's `f16` filename actually contains BF16 tensors. The local executor
+expands them exactly into F32, retaining their exponent range and values, and uses F32 CUDA
+matrix operations with F16 matrix execution disabled for that tower. This adds roughly
+1.86 GB of host weight storage and CUDA storage; the artifact and Q4 language weights are
+unchanged. Filename precision is not an execution-precision guarantee.
+
+Image token-budget preflight uses compiled configuration bound to the pinned projector's
+expected SHA-256 and length. It does not open the projector or parse unverified metadata.
+The owner verifies the complete file before parsing/using its weights, then checks those
+parsed fields against the compiled configuration. Text-only requests never open it.
+
+`--timeout-ms` excludes queue wait and language-model loading, but includes the first lazy
+projector load, image encoding and generation. `--stop-after-duration` requests cancellation
+from CLI startup across all phases. Neither preempts an executing load or GPU kernel.
+
+CUDA vision attention streams its calculation without retaining a quadratic score array.
+Liveness-planned activation arenas and available-device-memory admission with a 1 GiB reserve
+bound allocation demand. These checks do not guarantee that every permitted shape fits;
+other device use and later allocations can change the available budget.
+
+The local renderer passed 19 model-free tests, and the core passed 11 tests on 3 October 2026.
+Release CLI preview checks passed inline/file/stdin inputs, variables, skipped branches,
+invalid syntax, forbidden constructs, duplicate variables and input exclusivity, using
+missing image/model locations to check that previews do not acquire those resources.
+Selected Rust checks passed 516 distinct tests: 238 owned-package library tests, 270 vendored
+Makepad tests and 8 core integration tests. Two existing host-dependent tests remained ignored;
+Clippy passed for the changed owned packages.
+Live CUDA checks recognised synthetic 224×224 red-square PNG and blue-circle JPEG fixtures,
+preserved their order in a two-image prompt, and reversed the description when image order
+was reversed. Traces counted 49 image positions per fixture. Resident cancellation at 150 ms
+ended nonzero, followed by successful image and text recovery. Missing files, unsupported
+PPM, Windows drive-relative paths, legacy-provider images and explicit context overflow were
+rejected. The final locally installed build also recognised a 768×512 PNG's red square on the
+left and blue circle on the right, using 384 image positions and 413 total prompt positions.
+Independent preprocessing/embedding parity and shapes beyond that tested fixture remain
+unqualified; these narrow checks do not establish general vision accuracy.
+
+With a prewarmed local language service, the first 224×224 image request reached visible-token
+readiness in 2.071 s; subsequent single-image requests took 0.623–0.717 s and ordered-pair
+requests 0.956–1.028 s. These JSON runs emitted stdout only after completion. Fresh processes
+that loaded their own language and vision models took 6.873–13.361 s to token readiness, with
+uncontrolled disk-cache state. Debug/NDJSON diagnostics and GPU-memory sampling were enabled.
+The 8,192-token context and 40-token generation cap produced short fixture-specific answers;
+these are individual samples, not a throughput or general latency guarantee.
+
+The highest sampled whole-device usage was 21,688 MiB, including an approximately 1,857 MiB
+baseline. It does not establish larger-image memory fit. The captured release executable had
+SHA-256 `fa8d0d543125ee8e15bbc6572f37d9399111db1554b8f6c0df57faf04854247c` and was built from the
+uncommitted working patch over `6aaae2cfc36dd0f27f5a5f48aea578d49ea2c32a`. Its base commit alone
+does not reproduce the changes. No remote publication occurred during qualification.
+
+The final locally installed executable has SHA-256
+`5fbbfc508104bdb5d133e0cd7dab158bc0a2cf53af7a1fb29c77040410fe7f22`. Its fresh-process non-square
+fixture reached visible-token readiness in 8.831 s, completed 21 output tokens in 9.243 s,
+and recorded 11.759 s harness wall time including startup and GPU-sampler shutdown.
+Its highest sampled whole-device usage was 21,686 MiB. This separate capture retains its own
+build identity; the preceding 10-sample timings belong to the earlier executable. See
+[image prompts](https://teamdman.github.io/teamy-docs/image-prompts.html) for the complete
+measurement boundaries and qualification record.
 
 `--log-level` aliases `--log-filter`; `--log-file` appends NDJSON to an explicit file.
 For local builds, `scripts/cargo-cuda.ps1 -CargoArguments @('build', '--release', '--locked', '-p', 'teamy_llm_cli')`
@@ -162,11 +254,12 @@ A long-lived `TeamyLlmService` also retains the default hybrid CUDA runtime per 
 first request. This reuses lazily populated GPU weight caches for later requests; preparing a model
 invalidates its cached runtime so updated weights are never reused.
 The service also caches tokenizers, reloading when file length or modification time changes.
-Runtime reuse requires the same service process. Without `--address`, each CLI prompt process
-loads its own runtime. With `--address`, fresh clients can reuse a prewarmed local service.
+Runtime reuse requires the same service process. Without `--daemon`, each CLI prompt process
+loads its own runtime. With `--daemon`, fresh clients can reuse a prewarmed local service.
 Switching between Burn and GGUF drops the competing runtime objects to limit GPU memory pressure.
-Allocator-held GPU memory can outlive those drops; interactive prompt/decision mode changes use an
-owned-process replacement to release the previous backend's residency.
+Allocator-held GPU memory can outlive those drops; local interactive prompt/decision mode changes
+use an owned-process replacement to release the previous backend's residency. Daemon mode retains
+its model-free relay child and leaves provider ownership with the independent server.
 
 ## Resident local service
 
@@ -178,22 +271,91 @@ teamy-llm serve --address 'local://\\.\pipe\teamy-llm-service' `
   --model qwen3.8-27b-uncensored-q4-k-m --context-tokens 8192
 ```
 
+`serve` defaults to 64 tokens per prefill scheduling step. The service and GGUF
+load configuration use the same default; explicit `--prefill-tokens` values take
+precedence. Fresh `--daemon` clients keep their process-per-request behavior.
+There is no automatic daemon startup: a future `teamy-llm serve` launch uses this
+default unless its command line supplies an override.
+
+Larger chunks can improve throughput by doing more input work per GPU step. They
+can require more activation/workspace memory (reservation depends on chunk size
+and resident slot count) and delay another request or cancellation until the
+current GPU step finishes. Chunk size also changes floating-point reduction and
+rounding: scores from different configurations are not numerically identical,
+and selections can change, especially near ties. The measured local fixture kept
+its selections; that does not guarantee identical selections on other inputs.
+
+The local Qwen3.8-27B Q4_K_M/RTX 4090 100-client JSON qualification took 15.85 s
+at 64 tokens versus 43.92–44.44 s at 16. These measurements are workload-specific.
+To restore the previous qualified scoring configuration, gracefully stop the
+daemon and restart it with an explicit override:
+
+```powershell
+teamy-llm stop
+teamy-llm serve --prefill-tokens 16
+```
+
+Restart with `teamy-llm serve` to return to the 64-token default. Preserve any other
+explicit endpoint, model or scheduling options when restarting. An already
+running daemon retains its launch configuration.
+
 Then run fresh prompt clients from another terminal:
 
 ```powershell
-teamy-llm prompt --address 'local://\\.\pipe\teamy-llm-service' `
+teamy-llm prompt --daemon `
   --model qwen3.8-27b-uncensored-q4-k-m --context-tokens 8192 `
   --max-new-tokens 64 'Why is the sky blue?'
 Get-Content ./prompt.txt -Raw -Encoding utf8 | teamy-llm prompt `
-  --address 'local://\\.\pipe\teamy-llm-service' `
+  --daemon `
   --model qwen3.8-27b-uncensored-q4-k-m --context-tokens 8192 --max-new-tokens 64 -
 ```
 
-Keep the same model and context capacity to reuse the prewarmed runtime. A client must specify
-`--model`; this IPC mode does not accept `--model-dir`. The address uses local IPC, with no TCP
-fallback or automatic local load if connection fails. Omitting the service's model starts a
-listener that loads models on their first request. Ctrl+C cancels active generation and drains
-the service's blocking jobs before shutdown. Cancellation cannot preempt a running GPU kernel.
+Keep the same model and context capacity to reuse the prewarmed runtime. An explicit `--model`
+selects the server's named inventory; omitting it uses the server's configured default. Prompt
+`--model-dir` remains local-only. The transport accepts local IPC, with no TCP fallback,
+automatic server start or local inference fallback on connection failure. Omitting the
+service's model starts a listener that loads models on their first request.
+
+The client option has three states: omitted or `--no-daemon` uses local inference; bare
+`--daemon` connects to the default endpoint; `--daemon '<local-endpoint>'` selects another
+endpoint. Do not combine the two flags. A bare optional-value option consumes the next
+non-option token, so put positional prompt text first or use `--daemon -- 'Question'`.
+`serve --address` remains the server's listening configuration.
+
+Decision and interactive clients use the same selection:
+
+```powershell
+teamy-llm decide --prompt 'A note about writing a Rust program' `
+  --choice 'Writing programs' --choice 'Playing games' --daemon
+teamy-llm interactive --daemon --model qwen3.8-27b-uncensored-q4-k-m --max-new-tokens 64
+teamy-llm prompt 'Why is the sky blue?' --daemon 'local://\\.\pipe\teamy-llm-review'
+```
+
+The daemon resolves an omitted native Julia model location from its own record. Explicit
+decision model/library paths become client-resolved absolute paths and are then opened by
+the server. Interactive daemon mode owns a transport relay child with no model runtimes;
+the independently started server owns inference and remains running when that client quits.
+
+Request-scoped tracing returns on a separate typed diagnostic channel. Client `--log-filter`
+selects source events independently of the server's own console/file filters. Direct prompt
+and decision clients retain source metadata, span stack and span-close busy/idle nanoseconds
+as `daemon_*` fields in their `--log-file` NDJSON. Interactive mode first replays the typed
+events inside its relay child, then the parent captures formatted stderr under `worker_log`;
+the embedded source fields are text rather than first-class parent JSON fields. Recognized
+tracing records preserve their level and source filter across that extra hop, while arbitrary
+native stderr remains subject to the parent's ordinary worker filter.
+The capture queue is bounded to 128 events with a 16 KiB aggregate text payload per event.
+Nonblocking capture truncates or drops excess diagnostics and returns a count summary;
+inference and cancellation never wait for diagnostic credit. Human replay uses the usual
+stderr writer, with NDJSON independent of terminal ownership.
+
+Ctrl+C or duration cancellation cancels the client's active call, not the server. Server
+shutdown separately cancels and drains its active blocking jobs. Neither can preempt a
+running GPU kernel. `--stop-after` observes client spans and forwarded event messages;
+forwarded source span stacks are metadata and do not establish server-side span selection.
+See [resident inference connections](https://teamdman.github.io/teamy-docs/resident-inference.html)
+and [request diagnostics](https://teamdman.github.io/teamy-docs/logging.html#forward-one-requests-diagnostics)
+for the locally added interface and its MFT prior art.
 
 ## Resident interactive inference
 
@@ -206,8 +368,18 @@ teamy-llm model default show
 teamy-llm model list --output-format text
 ```
 
-Enter submits; Shift+Enter inserts a newline where supported. Ctrl+C or Esc cancels active
-work and quits when idle; Ctrl+Q quits. Tab switches to finite-choice mode when configured:
+The `>>>` line prompt uses normal terminal scrollback. Enter submits; Alt+Enter or
+Shift+Enter inserts a newline where the terminal supports it. A trailing backslash
+continues input on another line. For reliable multiline paste on every backend,
+enter `"""` on a line by itself, paste/type the block, then enter `"""` on its own line
+to submit. The draft shows `...` while this block is open. Bracketed multiline paste
+also stays in one turn until Enter where the terminal backend supplies paste events;
+the Windows console backend supplies ordinary key events instead. Ctrl+U abandons
+the current draft and exits multiline mode.
+Left/Right/Home/End, Backspace/Delete and Ctrl+U edit the draft. Ctrl+C or Esc cancels
+active work and quits when idle; Ctrl+Q or Ctrl+D quits. `/help` lists controls, `/exit`
+quits, and `/clear` (or `/reset`) clears the conversation while retaining the model.
+`/decide` switches to finite-choice JSON input when configured; `/chat` returns to chat:
 
 ```powershell
 teamy-llm interactive --model qwen3.8-27b-uncensored-q4-k-m --max-new-tokens 64 `
@@ -215,17 +387,30 @@ teamy-llm interactive --model qwen3.8-27b-uncensored-q4-k-m --max-new-tokens 64 
   --runtime-library ./runtime/onnxruntime.dll --device cuda --allow-cpu-fallback
 ```
 
-The interface owns stderr and keeps one inference child resident within each mode. Its
-native diagnostics are captured, human logs are bounded and buffered, and optional NDJSON
-continues independently. Repeated prompts retain validated weights and tokenizers. Each
-prompt is still an independent turn; displayed history is not sent as conversation input.
-Switching prompt/decision modes replaces the child to release allocator-held GPU memory.
-Returning to a mode therefore loads its model again. Cancellation is cooperative.
+Without `--daemon`, the interface owns stderr and keeps one inference child resident within each mode. Its
+native diagnostics are captured, human logs print between output chunks with the draft
+redrawn safely, and optional NDJSON continues independently with existing destination
+filters. No alternate screen or scrollback clearing is used. Repeated prompts retain
+validated weights and tokenizers. Successful turns extend a typed user/assistant history
+sent through the worker and daemon to the provider. Failed, cancelled, and malformed
+replies never add a turn; a cancelled partial answer may remain visible in scrollback.
+Decisions do not enter chat history. Daemon chat checks conversation capability before
+submitting inference; restart an older daemon with the updated CLI to enable retained chat.
+
+Conversation input is bounded to 64 completed turns and 1 MiB. `--context-tokens`
+sets a hard total formatted input/output budget (default 8192). Tokenized input plus
+an explicit `--max-new-tokens` must fit before numerical runtime loading; overflow
+reports an error and keeps existing history for `/clear` or a new larger-budget session.
+Without an output token limit, generation is capped at the remaining context capacity.
+There is no automatic eviction of earlier conversation turns.
+Switching between different local providers replaces the child to release allocator-held
+GPU memory; returning then reloads its model. Managed Qwen prompt/decision requests share
+resident weights, and daemon clients retain their model-free relay across mode changes. Cancellation is cooperative.
 
 `--script ./sessions/repeat.json` exercises the same engine without terminal drawing,
 using bounded version1 actions and one typed JSON outcome per action. Request failures are
 shaped outcomes; invalid scripts, broken transports and shutdown failures exit nonzero.
-For two independent turns in one resident prompt worker, save this versioned input:
+For two conversation turns in one resident prompt worker, save this versioned input:
 
 ```json
 {"version":1,"actions":[{"prompt":{"text":"Why is the sky blue?"}},{"prompt":{"text":"What causes a rainbow?"}}]}
@@ -256,8 +441,7 @@ Session-script `elapsed-ms` measures parent time from before submission through 
 including a mode-change worker restart. `first-token-ms` uses that same parent start and records
 the first token event, which may contain empty text. Successful `worker-elapsed-ms` measures the
 child job separately, excluding parent restart and transport. The first action starts after the
-initial worker handshake, so these fields do not measure full CLI startup. The TUI currently
-starts its live busy timer after submission and reports worker duration on completion.
+initial worker handshake, so these fields do not measure full CLI startup.
 
 The vendored Makepad loader now supports a read-only Windows mapping through `memmap2`. It
 retains a file handle that excludes ordinary writes and deletion while the mapping is alive.
@@ -301,14 +485,14 @@ selection. Device assertions and failures in an external driver are outside this
 
 ## Performance baseline
 
-The benchmark command defaults to the fixed prompt `Why is the sky blue?`, a 200-token cap, and
+The `doctor benchmark` command defaults to the fixed prompt `Why is the sky blue?`, no output-token cap, and
 both native prompt modes. Its versioned report contains one row per request. Reports default
 to text on a terminal and JSON when redirected; `--output-format json` requests JSON explicitly:
 
 ```powershell
 .\scripts\cargo-cuda.ps1 -CargoArguments @(
   'run', '--release', '--locked', '-p', 'teamy_llm_cli', '--',
-  'benchmark', '--timeout-ms', '600000'
+  'doctor', 'benchmark', '--timeout-ms', '600000'
 )
 ```
 
@@ -332,7 +516,7 @@ build:
 ```powershell
 .\scripts\cargo-cuda.ps1 -CargoArguments @(
   'run', '--release', '--locked', '-p', 'teamy_llm_cli', '--features', 'tracy', '--',
-  'benchmark', '--no-thinking', '--max-new-tokens', '64', '--timeout-ms', '600000'
+  'doctor', 'benchmark', '--no-thinking', '--max-new-tokens', '64', '--timeout-ms', '600000'
 )
 ```
 
@@ -370,3 +554,89 @@ driver on a compatible machine:
 cargo test --workspace cuda_13
 cargo test -p teamy_llm_burn_qwen35 installed_cuda_runtime_matches_contract_when_cuda_path_is_configured -- --ignored
 ```
+
+
+## Runtime inspection and diagnostics
+
+The public surface is `status`, `serve`, `stop`, `prompt`, `decide`, `interactive`,
+`doctor [benchmark]`, and the existing `model` management commands. `decide model list`
+reports decision compatibility separately from generation preparation. The former public
+`health`, `memory`, `benchmark`, `top-tokens`, `top-completions`, and `rank` commands are
+retired without compatibility aliases. Backend token/continuation scoring and its numerical
+tests remain internal; they do not establish GGUF support for those diagnostics.
+
+```powershell
+teamy-llm status --output-format json
+teamy-llm serve
+teamy-llm stop
+teamy-llm doctor --output-format json
+teamy-llm doctor benchmark --model qwen3.8-27b-uncensored-q4-k-m --no-thinking --repeat 3 --max-new-tokens 32
+```
+
+`status` queries an existing local daemon, never starts one, and never loads weights.
+`--address` selects an isolated local endpoint for status/stop/serve. A completed status
+observation exits successfully even when `reachable` is false; inspect its reason field.
+It reports the answering daemon's PID/build, default selection, resident models, outstanding
+inference calls and GGUF lane/cache allocations. NVIDIA device memory is device-wide and
+rounded to MiB; it is not per-process ownership. Julia/Burn allocation bytes and WDDM
+per-process bytes are explicitly unavailable, rather than represented as zero. A busy
+exclusive numerical owner can make the allocation detail temporarily unavailable.
+
+`stop` requests cancellation of active/queued inference and waits for owners to drain before
+closing the selected listener. Active model preparation is drained to completion. Running GPU
+kernels cannot be forcibly preempted. The reply
+records drained work and requested shutdown; it does not kill a PID or stop unrelated work.
+A disconnected stop client still initiates shutdown. A 30-second client drain timeout is an
+error, not a claim that the daemon exited. Status is observational; stop is a mutating control.
+
+Plain `doctor` checks CUDA prerequisites, artifact metadata/presence and declared selected-model
+capabilities. It does not load weights, perform inference, or guarantee image/cache admission.
+`doctor benchmark` executes text generation in one process; its rows record the model, backend,
+execution scope and `initially-resident` state. A fresh process's first load and later cache reuse
+must not be conflated with uncontrolled operating-system disk-cache warmth. Prompt/decide routing
+is unchanged: omission of `--daemon` executes locally; explicit `--daemon` reuses that service.
+
+## Decision reports and TSV
+
+`decide` defaults to human text for both text flags and JSON request input, including redirected
+stdout. The report repeats acquired prompt text, shows the selection criterion, preserves input
+choice IDs/order, marks the best ID, and shows normalized choice scores. These are scores among
+the supplied choices, not calibrated certainty or a generated explanation. Images appear only as
+`[image]`; acquired bytes and source paths are never interpolated into the report. `NO_COLOR`
+disables styling; redirected text has no ANSI.
+
+Use `--output-format json` for the unchanged complete typed result. For a minimal PowerShell
+pipeline, TSV has one header plus one physical row per choice in input order:
+`option_id`, `choice`, `probability`, `logit`, `is_best`. Numeric probabilities/logits retain
+round-trip f64 precision, not rounded percentages. Booleans are `true`/`false`.
+
+```powershell
+teamy-llm decide --prompt 'Choose a language' --choice Rust --choice Python --output-format tsv |
+    ConvertFrom-Csv -Delimiter "`t" |
+    ForEach-Object { [double]::Parse($_.probability, [Globalization.CultureInfo]::InvariantCulture) }
+```
+
+TSV escapes backslash as `\\`, tab as `\t`, carriage return as `\r`, newline as `\n`, and
+other control characters as `\u{hex}`. Thus choice labels cannot add columns/rows or inject
+ANSI. Escapes are literal text in `ConvertFrom-Csv` fields; decode only if original label controls
+are needed. Other typed reports also accept TSV, with Rust field names as stable headers and
+nested fields represented as compact JSON with the same cell escaping. Prompt remains a text/JSON
+stream and rejects CSV/TSV. Decision CSV remains unsupported; existing general CSV behavior is
+unchanged. Machine stdout contains no headings, percentages, styling or progress; diagnostics use
+stderr. Check exit status before consuming any output.
+
+Routine load/tokenization/queue/session/vision and request timing spans, cache-resume details,
+first-token notices and intentional default-model selection are DEBUG. Actionable memory
+pressure, admission refusal and degraded behavior retain warnings/errors; deliberate model
+preparation and listener lifecycle retain INFO. Command dispatch and completion use direct DEBUG
+events with the command name, success, cancellation state and elapsed milliseconds. There is no
+command-as-work progress envelope or 0-of-1 counter. Actual work may report safe, operation-specific
+counts and rates through tracing.
+
+Stderr defaults to INFO; `--log-filter`/`--log-level` overrides `--debug`, then `RUST_LOG`.
+`--log-format text|ndjson` controls diagnostics separately from result `--output-format`.
+`--log-file '<capture.ndjson>'` independently defaults to DEBUG and NDJSON; use `--log-file-filter`
+and `--log-file-format` to override those defaults. Automatic span-close timing receipts go to
+the file, including daemon and owned interactive-worker receipts, rather than human stderr.
+Useful INFO updates and WARN/ERROR events remain visible. Tracy retains its separate profiling
+filter. See [logging and progress guidance](https://teamdman.github.io/teamy-docs/logging.html#local-independent-sink-rollout).

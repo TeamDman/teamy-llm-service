@@ -1,6 +1,8 @@
 use eyre::{Context, bail};
 use facet::Facet;
 use facet_json::RawJson;
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
@@ -26,6 +28,11 @@ pub const MODEL_METADATA_FILE_NAME: &str = "model-metadata.json";
 pub const DEFAULT_LLM_MODEL_NAME: &str = "qwopus-3.5-9b-coder-q4-k-m";
 pub const ORCA_QWEN_MODEL_NAME: &str = "qwen3.8-27b-uncensored-q4-k-m";
 pub const ORCA_QWEN_GGUF_FILE: &str = "Qwen3.8-27B-Uncensored-Q4_K_M.gguf";
+pub const ORCA_QWEN_MMPROJ_FILE: &str = "mmproj-Qwen3.8-27B-Uncensored-f16.gguf";
+pub const ORCA_QWEN_MMPROJ_BYTES: u64 = 931_145_984;
+pub const ORCA_QWEN_MMPROJ_SHA256: &str =
+    "add205b7bfdb3f71f6da36b0a82aa20928dd829a920878c602628cdfbebc5288";
+pub const MMPROJ_IDENTITY_FILE_NAME: &str = "mmproj-identity.json";
 pub const ORCA_QWEN_GGUF_REVISION: &str = "fc437a3374c9977bdc339a8ec106dcd9a0357001";
 pub const ORCA_QWEN_SOURCE_REVISION: &str = "8cb32d72080f6a47bf34dc5adf8067daa6c63a31";
 const BURN_TEXT_ONLY_MODEL_PLACEHOLDER: &str = "This placeholder marks a Teamy Burn-text-only model directory. The Rust runtime uses the converted burn-text bundle rather than this GGUF file.\n";
@@ -75,8 +82,8 @@ pub const KNOWN_LLM_MODELS: [KnownLlmModel; 2] = [
         model_file_name: ORCA_QWEN_GGUF_FILE,
         parameter_count: "27B",
         size_estimate: "15.66 GiB (16,810,714,496 bytes)",
-        // This runtime slice accepts text only; the upstream model's vision tower is separate.
-        supports_vision: false,
+        // The quantized CUDA adapter accepts vision after its matching projector is prepared.
+        supports_vision: true,
         supports_tool_calling: false,
     },
 ];
@@ -151,6 +158,19 @@ pub struct PreparedLlmModel {
     pub registration_warning: Option<String>,
 }
 
+/// A preparation receipt, not a source of authority for an expected artifact hash.
+/// Runtime identity checks must compare the file to independently pinned expectations.
+#[derive(Clone, Debug, PartialEq, Eq, Facet)]
+pub struct LlmMmprojIdentity {
+    pub version: u32,
+    pub model_name: String,
+    pub source_repo_id: String,
+    pub source_revision: String,
+    pub file_name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenizerConfigSummary {
     pub path: PathBuf,
@@ -206,7 +226,30 @@ pub fn model_file_url(known: &KnownLlmModel) -> String {
 
 #[must_use]
 pub fn mmproj_file_url(known: &KnownLlmModel) -> String {
-    hugging_face_resolve_url(known.model_repo_id, MMPROJ_FILE_NAME)
+    format!(
+        "https://huggingface.co/{}/resolve/{}/{}",
+        known.model_repo_id,
+        mmproj_source_revision(known),
+        mmproj_file_name(known),
+    )
+}
+
+#[must_use]
+pub fn mmproj_file_name(known: &KnownLlmModel) -> &'static str {
+    if known.name == ORCA_QWEN_MODEL_NAME {
+        ORCA_QWEN_MMPROJ_FILE
+    } else {
+        MMPROJ_FILE_NAME
+    }
+}
+
+#[must_use]
+pub fn mmproj_source_revision(known: &KnownLlmModel) -> &'static str {
+    if known.name == ORCA_QWEN_MODEL_NAME {
+        ORCA_QWEN_GGUF_REVISION
+    } else {
+        "main"
+    }
 }
 
 #[must_use]
@@ -351,12 +394,7 @@ pub fn inspect_model_files(root: &Path) -> eyre::Result<LlmModelArtifacts> {
         );
     }
 
-    let mmproj_path = root.join(MMPROJ_FILE_NAME);
-    let mmproj_path = if mmproj_path.is_file() {
-        Some(mmproj_path)
-    } else {
-        None
-    };
+    let mmproj_path = declared_mmproj_path(root, &metadata)?;
 
     Ok(LlmModelArtifacts {
         root: root.to_path_buf(),
@@ -380,6 +418,24 @@ fn declared_model_path(root: &Path, metadata: &LlmManagedModelMetadata) -> eyre:
         return Ok(root.join(ORCA_QWEN_GGUF_FILE));
     }
     Ok(root.join(MODEL_FILE_NAME))
+}
+
+fn declared_mmproj_path(
+    root: &Path,
+    metadata: &LlmManagedModelMetadata,
+) -> eyre::Result<Option<PathBuf>> {
+    let expected = if metadata.model_name == ORCA_QWEN_MODEL_NAME {
+        ORCA_QWEN_MMPROJ_FILE
+    } else {
+        MMPROJ_FILE_NAME
+    };
+    if let Some(declared) = &metadata.mmproj_file_name
+        && declared != expected
+    {
+        bail!("Vision projector metadata must name the matching model's published artifact");
+    }
+    let path = root.join(expected);
+    Ok(path.is_file().then_some(path))
 }
 
 #[must_use]
@@ -622,12 +678,18 @@ pub async fn prepare_known_llm_model(
 
     let managed_dir = managed_model_dir(cache_home, known.name);
     if managed_dir.is_dir() && !overwrite {
-        let artifacts = inspect_model_dir(&managed_dir).wrap_err_with(|| {
+        let mut artifacts = inspect_model_dir(&managed_dir).wrap_err_with(|| {
             format!(
                 "Managed LLM model directory {} already exists but could not be inspected cleanly",
                 managed_dir.display()
             )
         })?;
+        if artifacts.metadata.model_name != known.name {
+            bail!("Existing managed directory contains a different model than requested");
+        }
+        if include_mmproj {
+            install_missing_mmproj(&mut artifacts, known).await?;
+        }
         let (registered_model_dirs, registration_warning) =
             try_add_registered_model_dir(app_home, &managed_dir);
         return Ok(PreparedLlmModel {
@@ -675,11 +737,20 @@ pub async fn prepare_known_llm_model(
     )
     .await?;
     if include_mmproj {
-        download_to_file(&mmproj_file_url(known), &staging_dir.join(MMPROJ_FILE_NAME)).await?;
+        download_to_file(
+            &mmproj_file_url(known),
+            &staging_dir.join(mmproj_file_name(known)),
+        )
+        .await?;
     }
     write_model_metadata(&staging_dir, known, include_mmproj)?;
 
-    let _artifacts = inspect_model_dir(&staging_dir)?;
+    let mut artifacts = inspect_model_dir(&staging_dir)?;
+    if include_mmproj {
+        // Fresh installations use the same identity validation/receipt path as additive ones.
+        // All work is inside the unpublished model staging directory at this point.
+        install_missing_mmproj(&mut artifacts, known).await?;
+    }
     if managed_dir.exists() {
         remove_existing_path(&managed_dir).wrap_err_with(|| {
             format!(
@@ -938,7 +1009,7 @@ pub fn write_model_metadata(
         architecture: known.architecture.to_owned(),
         quantization: known.quantization.to_owned(),
         model_file_name: known.model_file_name.to_owned(),
-        mmproj_file_name: include_mmproj.then(|| MMPROJ_FILE_NAME.to_owned()),
+        mmproj_file_name: include_mmproj.then(|| mmproj_file_name(known).to_owned()),
         hf_config_file_name: HF_CONFIG_FILE_NAME.to_owned(),
         tokenizer_file_name: TOKENIZER_FILE_NAME.to_owned(),
         tokenizer_config_file_name: TOKENIZER_CONFIG_FILE_NAME.to_owned(),
@@ -953,6 +1024,162 @@ pub fn write_model_metadata(
         facet_json::to_vec_pretty(&metadata).context("Failed to encode LLM model metadata")?,
     )
     .wrap_err_with(|| format!("Failed to write {}", metadata_path.display()))
+}
+
+async fn install_missing_mmproj(
+    artifacts: &mut LlmModelArtifacts,
+    known: &KnownLlmModel,
+) -> eyre::Result<()> {
+    let destination = artifacts.root.join(mmproj_file_name(known));
+    let identity = if destination.is_file() {
+        // An interrupted additive installation may have published the projector before its
+        // metadata update. Validate and finish that installation without replacing the file.
+        inspect_mmproj_identity(&destination, known)?
+    } else {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let staged = artifacts.root.join(format!(
+            ".mmproj-install-{}-{suffix}.gguf",
+            std::process::id()
+        ));
+        tracing::info!(
+            model = known.name,
+            file = mmproj_file_name(known),
+            revision = mmproj_source_revision(known),
+            "Installing missing vision projector without replacing existing model artifacts"
+        );
+        download_to_file(&mmproj_file_url(known), &staged).await?;
+        let identity = inspect_mmproj_identity(&staged, known)?;
+        publish_staged_mmproj(&staged, &destination)?;
+        identity
+    };
+    finish_mmproj_install(artifacts, known, identity)?;
+    Ok(())
+}
+
+fn publish_staged_mmproj(staged: &Path, destination: &Path) -> eyre::Result<()> {
+    // Both paths are on the same filesystem. A hard link publishes the fully downloaded file
+    // atomically and fails if a concurrent caller has already installed the destination.
+    // Unlike rename on some platforms, it cannot silently overwrite an existing projector.
+    std::fs::hard_link(staged, destination)
+        .wrap_err("Failed to publish staged projector without overwriting an existing file")?;
+    std::fs::remove_file(staged).wrap_err("Projector installed, but staging link removal failed")
+}
+
+fn inspect_mmproj_identity(path: &Path, known: &KnownLlmModel) -> eyre::Result<LlmMmprojIdentity> {
+    let mut input = std::fs::File::open(path).wrap_err("Failed to open vision projector")?;
+    if known.name == ORCA_QWEN_MODEL_NAME && input.metadata()?.len() != ORCA_QWEN_MMPROJ_BYTES {
+        bail!("Vision projector size differs from the pinned Orca artifact identity");
+    }
+    let mut hasher = Sha256::new();
+    let mut bytes = 0_u64;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .wrap_err("Failed to hash vision projector")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes += u64::try_from(read)?;
+    }
+    if bytes == 0 {
+        bail!("Downloaded vision projector is empty");
+    }
+    let sha256 = format!("{:x}", hasher.finalize());
+    if known.name == ORCA_QWEN_MODEL_NAME {
+        validate_orca_mmproj_digest(bytes, &sha256)?;
+    }
+    Ok(LlmMmprojIdentity {
+        version: 1,
+        model_name: known.name.to_owned(),
+        source_repo_id: known.model_repo_id.to_owned(),
+        source_revision: mmproj_source_revision(known).to_owned(),
+        file_name: mmproj_file_name(known).to_owned(),
+        bytes,
+        sha256,
+    })
+}
+
+fn validate_orca_mmproj_digest(bytes: u64, sha256: &str) -> eyre::Result<()> {
+    if bytes != ORCA_QWEN_MMPROJ_BYTES || sha256 != ORCA_QWEN_MMPROJ_SHA256 {
+        bail!("Vision projector SHA-256 differs from the pinned Orca artifact identity");
+    }
+    Ok(())
+}
+
+fn finish_mmproj_install(
+    artifacts: &mut LlmModelArtifacts,
+    known: &KnownLlmModel,
+    identity: LlmMmprojIdentity,
+) -> eyre::Result<()> {
+    let destination = artifacts.root.join(mmproj_file_name(known));
+    write_json_atomically(
+        &artifacts.root.join(MMPROJ_IDENTITY_FILE_NAME),
+        &facet_json::to_vec_pretty(&identity)?,
+    )?;
+    let mut metadata = artifacts.metadata.clone();
+    metadata.mmproj_file_name = Some(mmproj_file_name(known).to_owned());
+    if known.name == ORCA_QWEN_MODEL_NAME {
+        metadata.supports_vision = known.supports_vision;
+    }
+    // Preserve legacy capability declarations and all language artifact identities.
+    write_json_atomically(
+        &artifacts.metadata_path,
+        &facet_json::to_vec_pretty(&metadata)?,
+    )?;
+    artifacts.mmproj_path = Some(destination);
+    artifacts.metadata = metadata;
+    Ok(())
+}
+
+fn write_json_atomically(path: &Path, bytes: &[u8]) -> eyre::Result<()> {
+    use std::io::Write;
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let staged = path.with_extension(format!("json-{}-{suffix}.part", std::process::id()));
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)?;
+    output.write_all(bytes)?;
+    output.sync_all()?;
+    drop(output);
+    std::fs::rename(staged, path).wrap_err("Failed to publish projector metadata update")
+}
+
+/// Read the additive projector's identity receipt without treating it as trusted authority.
+///
+/// # Errors
+/// Returns an unreadable or malformed receipt error.
+pub fn load_mmproj_identity(root: &Path) -> eyre::Result<LlmMmprojIdentity> {
+    const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
+    let path = root.join(MMPROJ_IDENTITY_FILE_NAME);
+    let declared = std::fs::metadata(&path)?;
+    if !declared.is_file() || declared.len() > MAX_RECEIPT_BYTES {
+        bail!("Vision projector identity receipt must be a regular file of at most 16 KiB");
+    }
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_RECEIPT_BYTES {
+        bail!("Vision projector identity receipt must be a regular file of at most 16 KiB");
+    }
+    let mut encoded = Vec::new();
+    file.by_ref()
+        .take(MAX_RECEIPT_BYTES + 1)
+        .read_to_end(&mut encoded)?;
+    if u64::try_from(encoded.len())? > MAX_RECEIPT_BYTES {
+        bail!("Vision projector identity receipt grew beyond 16 KiB while reading");
+    }
+    let receipt: LlmMmprojIdentity = facet_json::from_slice(&encoded)
+        .wrap_err("Failed to parse vision projector identity receipt")?;
+    if receipt.version != 1 {
+        bail!("Unsupported vision projector identity receipt version; expected 1");
+    }
+    Ok(receipt)
 }
 
 fn ensure_existing_dir(root: &Path) -> eyre::Result<()> {
@@ -988,10 +1215,17 @@ async fn download_to_file(url: &str, destination: &Path) -> eyre::Result<()> {
             format!("Failed to create download directory {}", parent.display())
         })?;
     }
-    if let Some((repo_id, file_name)) = parse_hugging_face_resolve_url(url)
-        && let Some(cached_source) = resolve_local_hugging_face_repo_file(repo_id, file_name)?
+    if let Some((repo_id, revision, file_name)) = parse_hugging_face_resolve_url(url)
+        && let Some(cached_source) =
+            resolve_local_hugging_face_repo_file(repo_id, revision, file_name)?
     {
-        tokio::fs::copy(&cached_source, destination)
+        let mut input = tokio::fs::File::open(&cached_source).await?;
+        let mut output = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .await?;
+        tokio::io::copy(&mut input, &mut output)
             .await
             .wrap_err_with(|| {
                 format!(
@@ -1000,6 +1234,7 @@ async fn download_to_file(url: &str, destination: &Path) -> eyre::Result<()> {
                     destination.display()
                 )
             })?;
+        output.flush().await?;
         return Ok(());
     }
     let client = reqwest::Client::builder()
@@ -1013,7 +1248,10 @@ async fn download_to_file(url: &str, destination: &Path) -> eyre::Result<()> {
     if !response.status().is_success() {
         bail!("Download failed from {url} with HTTP {}", response.status());
     }
-    let mut output = tokio::fs::File::create(destination)
+    let mut output = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
         .await
         .wrap_err_with(|| format!("Failed to create {}", destination.display()))?;
     while let Some(chunk) = response.chunk().await.wrap_err_with(|| {
@@ -1036,21 +1274,28 @@ async fn download_to_file(url: &str, destination: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
-fn parse_hugging_face_resolve_url(url: &str) -> Option<(&str, &str)> {
-    let prefix = "https://huggingface.co/";
-    let suffix = "/resolve/main/";
-    let remainder = url.strip_prefix(prefix)?;
-    let split_index = remainder.find(suffix)?;
-    let repo_id = &remainder[..split_index];
-    let file_name = &remainder[split_index + suffix.len()..];
-    Some((repo_id, file_name))
+fn parse_hugging_face_resolve_url(url: &str) -> Option<(&str, &str, &str)> {
+    let remainder = url.strip_prefix("https://huggingface.co/")?;
+    let (repo_id, artifact) = remainder.split_once("/resolve/")?;
+    let (revision, file_name) = artifact.split_once('/')?;
+    if !repo_id.contains('/')
+        || revision.is_empty()
+        || file_name.is_empty()
+        || Path::new(file_name)
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some((repo_id, revision, file_name))
 }
 
 fn resolve_local_hugging_face_repo_file(
     repo_id: &str,
+    revision: &str,
     file_name: &str,
 ) -> eyre::Result<Option<PathBuf>> {
-    for snapshot_dir in local_hugging_face_snapshot_dirs(repo_id) {
+    for snapshot_dir in local_hugging_face_snapshot_dirs(repo_id, revision) {
         let candidate = snapshot_dir.join(file_name);
         if candidate.is_file() {
             return Ok(Some(candidate));
@@ -1059,7 +1304,7 @@ fn resolve_local_hugging_face_repo_file(
     Ok(None)
 }
 
-fn local_hugging_face_snapshot_dirs(repo_id: &str) -> Vec<PathBuf> {
+fn local_hugging_face_snapshot_dirs(repo_id: &str, revision: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(hf_home) = std::env::var_os("HF_HOME") {
         roots.push(PathBuf::from(hf_home).join("hub"));
@@ -1083,18 +1328,32 @@ fn local_hugging_face_snapshot_dirs(repo_id: &str) -> Vec<PathBuf> {
     let mut snapshots = Vec::new();
     for root in roots {
         let repo_dir = root.join(&repo_cache_dir_name);
-        let refs_main = repo_dir.join("refs").join("main");
-        let snapshots_dir = repo_dir.join("snapshots");
-        if refs_main.is_file()
-            && let Ok(revision) = std::fs::read_to_string(&refs_main)
-        {
-            let snapshot_dir = snapshots_dir.join(revision.trim());
-            if snapshot_dir.is_dir() {
-                snapshots.push(snapshot_dir);
-            }
+        if let Some(snapshot_dir) = local_hugging_face_snapshot_dir(&repo_dir, revision) {
+            snapshots.push(snapshot_dir);
         }
     }
     snapshots
+}
+
+fn local_hugging_face_snapshot_dir(repo_dir: &Path, revision: &str) -> Option<PathBuf> {
+    // Pinned revisions never consult refs/main or another cached snapshot.
+    let resolved = if revision == "main" {
+        std::fs::read_to_string(repo_dir.join("refs/main")).ok()?
+    } else {
+        revision.to_owned()
+    };
+    let resolved = resolved.trim();
+    if resolved.is_empty()
+        || Path::new(resolved).components().count() != 1
+        || !matches!(
+            Path::new(resolved).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return None;
+    }
+    let snapshot_dir = repo_dir.join("snapshots").join(resolved);
+    snapshot_dir.is_dir().then_some(snapshot_dir)
 }
 
 fn write_burn_text_only_model_placeholder(path: &Path) -> eyre::Result<()> {
@@ -1294,6 +1553,271 @@ mod tests {
         let known = &KNOWN_LLM_MODELS[1];
         assert!(super::model_file_url(known).contains(super::ORCA_QWEN_GGUF_REVISION));
         assert!(super::tokenizer_file_url(known).contains(super::ORCA_QWEN_SOURCE_REVISION));
+    }
+
+    #[test]
+    fn projector_urls_and_metadata_use_each_models_published_artifact() {
+        let old = &KNOWN_LLM_MODELS[0];
+        let orca = &KNOWN_LLM_MODELS[1];
+        assert_eq!(
+            super::mmproj_file_url(old),
+            "https://huggingface.co/Jackrong/Qwopus3.5-9B-Coder-GGUF/resolve/main/mmproj.gguf"
+        );
+        assert_eq!(
+            super::mmproj_file_url(orca),
+            format!(
+                "https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-GGUF/resolve/{}/{}",
+                super::ORCA_QWEN_GGUF_REVISION,
+                super::ORCA_QWEN_MMPROJ_FILE
+            )
+        );
+        let directory = tempfile::tempdir().unwrap();
+        write_model_metadata(directory.path(), orca, true).unwrap();
+        let mut metadata: super::LlmManagedModelMetadata = facet_json::from_slice(
+            &std::fs::read(directory.path().join(MODEL_METADATA_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            metadata.mmproj_file_name.as_deref(),
+            Some(super::ORCA_QWEN_MMPROJ_FILE)
+        );
+        assert_eq!(
+            metadata.supports_vision, orca.supports_vision,
+            "preparation preserves the declared runtime capability"
+        );
+        std::fs::write(
+            directory.path().join(super::MMPROJ_FILE_NAME),
+            b"wrong projector",
+        )
+        .unwrap();
+        assert_eq!(
+            super::declared_mmproj_path(directory.path(), &metadata).unwrap(),
+            None
+        );
+        let expected = directory.path().join(super::ORCA_QWEN_MMPROJ_FILE);
+        std::fs::write(&expected, b"matching projector fixture").unwrap();
+        assert_eq!(
+            super::declared_mmproj_path(directory.path(), &metadata).unwrap(),
+            Some(expected)
+        );
+        for invalid in ["../projector.gguf", "mmproj.gguf", "/outside.gguf"] {
+            metadata.mmproj_file_name = Some(invalid.to_owned());
+            assert!(super::declared_mmproj_path(directory.path(), &metadata).is_err());
+        }
+    }
+
+    #[test]
+    fn pinned_hugging_face_cache_never_falls_back_to_main() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots/current-main")).unwrap();
+        std::fs::write(repo.join("refs/main"), "current-main\n").unwrap();
+        assert_eq!(
+            super::local_hugging_face_snapshot_dir(repo, "main"),
+            Some(repo.join("snapshots/current-main"))
+        );
+        assert_eq!(
+            super::local_hugging_face_snapshot_dir(repo, super::ORCA_QWEN_GGUF_REVISION),
+            None,
+            "an unrelated main snapshot cannot satisfy a pinned artifact"
+        );
+        let pinned = repo.join("snapshots").join(super::ORCA_QWEN_GGUF_REVISION);
+        std::fs::create_dir(&pinned).unwrap();
+        assert_eq!(
+            super::local_hugging_face_snapshot_dir(repo, super::ORCA_QWEN_GGUF_REVISION),
+            Some(pinned)
+        );
+        let url = super::mmproj_file_url(&KNOWN_LLM_MODELS[1]);
+        assert_eq!(
+            super::parse_hugging_face_resolve_url(&url),
+            Some((
+                "orcarouter/Qwen3.8-27B-Uncensored-GGUF",
+                super::ORCA_QWEN_GGUF_REVISION,
+                super::ORCA_QWEN_MMPROJ_FILE,
+            ))
+        );
+        assert!(
+            super::parse_hugging_face_resolve_url(
+                "https://huggingface.co/owner/repo/resolve/main/../outside"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn projector_publication_cannot_replace_an_existing_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged = directory.path().join("staged.gguf");
+        let destination = directory.path().join("mmproj.gguf");
+        std::fs::write(&staged, b"new projector").unwrap();
+        std::fs::write(&destination, b"existing projector").unwrap();
+        assert!(super::publish_staged_mmproj(&staged, &destination).is_err());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing projector");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"new projector");
+        std::fs::remove_file(&destination).unwrap();
+        super::publish_staged_mmproj(&staged, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new projector");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn orca_projector_requires_the_independently_pinned_size_and_digest() {
+        assert!(
+            super::validate_orca_mmproj_digest(
+                super::ORCA_QWEN_MMPROJ_BYTES,
+                super::ORCA_QWEN_MMPROJ_SHA256,
+            )
+            .is_ok()
+        );
+        assert!(
+            super::validate_orca_mmproj_digest(
+                super::ORCA_QWEN_MMPROJ_BYTES - 1,
+                super::ORCA_QWEN_MMPROJ_SHA256,
+            )
+            .is_err()
+        );
+        assert!(
+            super::validate_orca_mmproj_digest(super::ORCA_QWEN_MMPROJ_BYTES, &"0".repeat(64),)
+                .is_err()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join(super::ORCA_QWEN_MMPROJ_FILE);
+        std::fs::write(&file, b"wrong small artifact").unwrap();
+        assert!(super::inspect_mmproj_identity(&file, &KNOWN_LLM_MODELS[1]).is_err());
+        assert!(
+            !directory
+                .path()
+                .join(super::MMPROJ_IDENTITY_FILE_NAME)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn projector_receipt_loading_rejects_oversized_files_and_unknown_versions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(super::MMPROJ_IDENTITY_FILE_NAME);
+        std::fs::write(&path, vec![b' '; 16 * 1024 + 1]).unwrap();
+        assert!(
+            super::load_mmproj_identity(directory.path())
+                .unwrap_err()
+                .to_string()
+                .contains("16 KiB")
+        );
+        let receipt = super::LlmMmprojIdentity {
+            version: 2,
+            model_name: super::ORCA_QWEN_MODEL_NAME.into(),
+            source_repo_id: KNOWN_LLM_MODELS[1].model_repo_id.into(),
+            source_revision: super::ORCA_QWEN_GGUF_REVISION.into(),
+            file_name: super::ORCA_QWEN_MMPROJ_FILE.into(),
+            bytes: super::ORCA_QWEN_MMPROJ_BYTES,
+            sha256: super::ORCA_QWEN_MMPROJ_SHA256.into(),
+        };
+        std::fs::write(&path, facet_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        assert!(
+            super::load_mmproj_identity(directory.path())
+                .unwrap_err()
+                .to_string()
+                .contains("version")
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(super::load_mmproj_identity(directory.path()).is_err());
+    }
+
+    #[test]
+    fn prepared_orca_projector_updates_stale_vision_capability_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let known = &KNOWN_LLM_MODELS[1];
+        write_inspection_fixture(root);
+        std::fs::write(root.join(super::ORCA_QWEN_GGUF_FILE), b"language fixture").unwrap();
+        write_model_metadata(root, known, false).unwrap();
+        let mut artifacts = inspect_model_dir(root).unwrap();
+        artifacts.metadata.supports_vision = false;
+        let original = artifacts.metadata.clone();
+        let receipt = super::LlmMmprojIdentity {
+            version: 1,
+            model_name: known.name.into(),
+            source_repo_id: known.model_repo_id.into(),
+            source_revision: super::ORCA_QWEN_GGUF_REVISION.into(),
+            file_name: super::ORCA_QWEN_MMPROJ_FILE.into(),
+            bytes: super::ORCA_QWEN_MMPROJ_BYTES,
+            sha256: super::ORCA_QWEN_MMPROJ_SHA256.into(),
+        };
+        super::finish_mmproj_install(&mut artifacts, known, receipt.clone()).unwrap();
+        assert!(artifacts.metadata.supports_vision);
+        assert_eq!(
+            artifacts.metadata.mmproj_file_name.as_deref(),
+            Some(super::ORCA_QWEN_MMPROJ_FILE)
+        );
+        let mut updated = artifacts.metadata.clone();
+        updated.supports_vision = original.supports_vision;
+        updated.mmproj_file_name = original.mmproj_file_name.clone();
+        assert_eq!(updated, original);
+        assert_eq!(super::load_mmproj_identity(root).unwrap(), receipt);
+        assert_eq!(
+            std::fs::read(root.join(super::ORCA_QWEN_GGUF_FILE)).unwrap(),
+            b"language fixture"
+        );
+    }
+
+    #[tokio::test]
+    async fn additive_projector_prepare_preserves_language_artifacts_and_is_repeatable() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = super::AppHome(directory.path().join("app"));
+        let cache = super::CacheHome(directory.path().join("cache"));
+        let known = &KNOWN_LLM_MODELS[0];
+        let root = super::managed_model_dir(&cache, known.name);
+        std::fs::create_dir_all(&root).unwrap();
+        write_inspection_fixture(&root);
+        let identity_path = root.join("language-identity.json");
+        std::fs::write(&identity_path, b"preserved language identity").unwrap();
+        let preserved: Vec<_> = [
+            MODEL_FILE_NAME,
+            TOKENIZER_FILE_NAME,
+            TOKENIZER_CONFIG_FILE_NAME,
+            HF_CONFIG_FILE_NAME,
+            "language-identity.json",
+        ]
+        .into_iter()
+        .map(|name| (name, std::fs::read(root.join(name)).unwrap()))
+        .collect();
+        let original_metadata = inspect_model_dir(&root).unwrap().metadata;
+        // This file models a download published before its metadata was committed. Preparing
+        // must finish it locally; reaching the network would make this test fail.
+        std::fs::write(root.join(super::MMPROJ_FILE_NAME), b"projector fixture").unwrap();
+        for _ in 0..2 {
+            let prepared =
+                super::prepare_known_llm_model(&app, &cache, known.name, false, true, true)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                prepared.artifacts.mmproj_path,
+                Some(root.join(super::MMPROJ_FILE_NAME))
+            );
+            assert_eq!(
+                prepared.artifacts.metadata.mmproj_file_name.as_deref(),
+                Some(super::MMPROJ_FILE_NAME)
+            );
+            let mut updated = prepared.artifacts.metadata;
+            updated.mmproj_file_name = original_metadata.mmproj_file_name.clone();
+            assert_eq!(updated, original_metadata);
+            for (name, contents) in &preserved {
+                assert_eq!(
+                    std::fs::read(root.join(name)).unwrap(),
+                    *contents,
+                    "{name} was replaced"
+                );
+            }
+            let receipt = super::load_mmproj_identity(&root).unwrap();
+            assert_eq!(receipt.version, 1);
+            assert_eq!(receipt.model_name, known.name);
+            assert_eq!(receipt.source_revision, "main");
+            assert_eq!(receipt.bytes, 17);
+            assert_eq!(receipt.sha256.len(), 64);
+        }
+        assert!(!root.with_extension("staging").exists());
     }
 
     #[test]

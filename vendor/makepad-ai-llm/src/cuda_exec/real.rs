@@ -15,48 +15,46 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::Instant;
 
-use makepad_ai_cuda::{
-    begin_stream_capture, end_stream_capture, cublasCreate_v2, cublasDestroy_v2, cublasGemmEx,
-    cublasHandle_t, cublasSetStream_v2, cublasSgemm_v2, cudaFree, cudaGetDeviceCount,
-    cudaFreeHost, cudaGetErrorString, cudaHostAlloc, cudaMalloc, cudaMemGetInfo, cudaMemcpyAsync,
-    cudaDeviceSynchronize, cudaMemsetAsync, cudaSetDevice,
-    cudaStreamCreateWithFlags, cudaStreamDestroy, cudaStreamSynchronize, cudaStream_t, CudaGraphExec,
-    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T,
-    CUBLAS_STATUS_SUCCESS, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE, CUDA_R_16BF,
-    CUDA_R_16F, CUDA_R_32F, CUDA_STREAM_CAPTURE_MODE_RELAXED, CUDA_STREAM_NON_BLOCKING, CUDA_SUCCESS,
-};
-use makepad_ai_cuda::llm_ops::{
-    binary, cast_f32_bf16, cast_f32_f16_split, copy_strided, dequant_rows_bf16, device_info, fattn_mma_f16,
-    fattn_mma_fixup_bytes, fattn_vec_f16, fattn_vec_tmp_bytes, flash_decode, gated_delta_net,
-    get_rows_f32, get_rows_quant, glu, mmq_kind_j128, mmq_quant, mmq_quant_q81, mmv_f32,
-    mmv_quant, mmv_quant_q81, mmv_quant_q81_swiglu, mul_mat_batched, norm, quant_kind_block_bytes,
-    quant_kind_bytes_per_256, quant_kind_is_official_only, quant_kind_mmq_ds4, quant_kind_routes,
-    layer_norm, quantize_mmq_d4, quantize_mmq_ds4, quantize_q81, quantize_q81_batched,
-    rms_norm_mul, rope_multi, rope_vision, set_rows, softmax_mask, ssm_conv, unary, unary_mul,
-    upscale_bilinear,
-
-    QUANT_IQ3S as MKLLM_QUANT_IQ3S, QUANT_IQ4NL as MKLLM_QUANT_IQ4NL,
-    QUANT_IQ4XS as MKLLM_QUANT_IQ4XS, QUANT_Q3K as MKLLM_QUANT_Q3K,
-    QUANT_Q4K as MKLLM_QUANT_Q4K, QUANT_Q5K as MKLLM_QUANT_Q5K, QUANT_Q6K as MKLLM_QUANT_Q6K,
-    QUANT_Q80 as MKLLM_QUANT_Q80, ROUTE_MMQ, ROUTE_MMVQ,
-};
-use makepad_ai_cuda::roformer_ops::{
-    attn_head_dim_supported, roformer_attn_f32, roformer_attn_f32_tiled,
-    roformer_rope_normal_f32, ATTN_TILED_MIN_KEYS,
-};
 use crate::{
     ggml_row_size_for_type, Context, Op, Tensor, TensorId, TensorType, GGML_ROPE_TYPE_IMROPE,
     GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_VISION,
+};
+use makepad_ai_cuda::llm_ops::{
+    binary, cast_f32_bf16, cast_f32_f16_split, copy_strided, dequant_rows_bf16, device_info,
+    fattn_mma_f16, fattn_mma_fixup_bytes, fattn_vec_f16, fattn_vec_tmp_bytes, flash_decode,
+    gated_delta_net, get_rows_f32, get_rows_quant, glu, layer_norm, mmq_kind_j128, mmq_quant,
+    mmq_quant_q81, mmv_f32, mmv_quant, mmv_quant_q81, mmv_quant_q81_swiglu, mul_mat_batched, norm,
+    quant_kind_block_bytes, quant_kind_bytes_per_256, quant_kind_is_official_only,
+    quant_kind_mmq_ds4, quant_kind_routes, quantize_mmq_d4, quantize_mmq_ds4, quantize_q81,
+    quantize_q81_batched, rms_norm_mul, rope_multi, rope_vision, set_rows, softmax_mask, ssm_conv,
+    unary, unary_mul, upscale_bilinear, QUANT_IQ3S as MKLLM_QUANT_IQ3S,
+    QUANT_IQ4NL as MKLLM_QUANT_IQ4NL, QUANT_IQ4XS as MKLLM_QUANT_IQ4XS,
+    QUANT_Q3K as MKLLM_QUANT_Q3K, QUANT_Q4K as MKLLM_QUANT_Q4K, QUANT_Q5K as MKLLM_QUANT_Q5K,
+    QUANT_Q6K as MKLLM_QUANT_Q6K, QUANT_Q80 as MKLLM_QUANT_Q80, ROUTE_MMQ, ROUTE_MMVQ,
+};
+use makepad_ai_cuda::roformer_ops::{
+    attn_head_dim_supported, roformer_attn_f32, roformer_attn_f32_tiled, roformer_rope_normal_f32,
+    ATTN_TILED_MIN_KEYS,
+};
+use makepad_ai_cuda::{
+    begin_stream_capture, cublasCreate_v2, cublasDestroy_v2, cublasGemmEx, cublasHandle_t,
+    cublasSetStream_v2, cublasSgemm_v2, cudaDeviceSynchronize, cudaFree, cudaFreeHost,
+    cudaGetDeviceCount, cudaGetErrorString, cudaHostAlloc, cudaMalloc, cudaMemGetInfo,
+    cudaMemcpyAsync, cudaMemsetAsync, cudaSetDevice, cudaStreamCreateWithFlags, cudaStreamDestroy,
+    cudaStreamSynchronize, cudaStream_t, end_stream_capture, CudaGraphExec, CUBLAS_COMPUTE_32F,
+    CUBLAS_GEMM_DEFAULT_TENSOR_OP, CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS,
+    CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE, CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F,
+    CUDA_STREAM_CAPTURE_MODE_RELAXED, CUDA_STREAM_NON_BLOCKING, CUDA_SUCCESS,
 };
 
 use super::{CudaDeviceFeatures, ScratchEpoch};
 use crate::error::{LlamaError, Result};
 use crate::runtime::{
     build_hybrid_decode_graph_with_attention_key_count, build_hybrid_decode_graph_with_sequences,
-    build_hybrid_decode_writes,
-    collect_hybrid_decode_run, import_hybrid_graph_context, validate_hybrid_decode_layout,
-    HybridDecodeBatchLayout, HybridDecodeGraph, HybridDecodeOutputConfig, HybridDecodeRun,
-    HybridDecodeSpec, HybridSharedCacheTensorIds, ImportedHybridGraphContext, LogitsProbeInput,
+    build_hybrid_decode_writes, collect_hybrid_decode_run, import_hybrid_graph_context,
+    validate_hybrid_decode_layout, HybridDecodeBatchLayout, HybridDecodeGraph,
+    HybridDecodeOutputConfig, HybridDecodeRun, HybridDecodeSpec, HybridSharedCacheTensorIds,
+    ImportedHybridGraphContext, LogitsProbeInput,
 };
 use crate::weights::LoadedGgufWeights;
 
@@ -66,6 +64,8 @@ use crate::weights::LoadedGgufWeights;
 #[cfg(windows)]
 #[path = "initial_upload.rs"]
 mod initial_upload;
+#[path = "kernel_profile.rs"]
+mod kernel_profile;
 
 // cudaMemcpyKind::cudaMemcpyDeviceToDevice. Official ggml-cuda cpy.cu:418.
 const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
@@ -381,7 +381,11 @@ impl Drop for DeviceState {
             if !host.ptr.is_null() {
                 cudaFreeHost(host.ptr);
             }
-            for ev in [self.split_ev0.get(), self.split_ev1.get(), self.split_ev2.get()] {
+            for ev in [
+                self.split_ev0.get(),
+                self.split_ev1.get(),
+                self.split_ev2.get(),
+            ] {
                 if !ev.is_null() {
                     cudaEventDestroy(ev);
                 }
@@ -442,6 +446,9 @@ impl Drop for Arena {
 
 impl Runtime {
     pub(super) fn new() -> Result<Self> {
+        if std::env::var_os("TEAMY_GGUF_HOST_SPLIT").is_some() {
+            host_split_set_enabled(true);
+        }
         // Native host-launch diagnostics use this process-lifetime bridge so
         // the application's subscriber controls filtering and output ownership.
         makepad_ai_cuda::install_tracing_callback();
@@ -593,6 +600,96 @@ impl Runtime {
             }
         }
         features
+    }
+
+    pub(super) fn live_features(&self) -> Result<CudaDeviceFeatures> {
+        let mut features = self.state.features.clone();
+        let (mut free, mut total) = (0usize, 0usize);
+        unsafe {
+            check(
+                cudaMemGetInfo(&mut free, &mut total),
+                "live CUDA memory query",
+            )?;
+        }
+        features.free_vram_bytes = free as u64;
+        features.total_vram_bytes = total as u64;
+        Ok(features)
+    }
+
+    pub(super) fn scratch_bytes(&self) -> usize {
+        self.state.scratch_weights.borrow().size + self.state.scratch_acts.borrow().size
+    }
+
+    pub(super) fn arena_bytes(&self, arena: &Arena) -> (usize, usize) {
+        (arena.ro_split, arena.main_size)
+    }
+
+    /// Reconfiguration deliberately discards caches: the owner replays each admitted history.
+    /// Free the old mutable allocation first so resizing never requires two models or two
+    /// cache arenas at peak. Keep the read-only pointer untouched, including on allocation failure.
+    pub(super) fn replace_mutable_arena(&self, arena: &mut Arena, ctx: &Context) -> Result<()> {
+        if ctx.ro_split() == 0 || ctx.ro_split() != arena.ro_split {
+            return Err(LlamaError::format(
+                "cache resize requires unchanged mapped weights",
+            ));
+        }
+        let next_size = ctx.mem_size().saturating_sub(ctx.ro_split()).max(1);
+        let features = self.features();
+        if next_size as u64 + VRAM_RESERVE_BYTES
+            > features
+                .free_vram_bytes
+                .saturating_add(arena.main_size as u64)
+        {
+            return Err(LlamaError::unsupported(format!(
+                "mutable cache resize needs {} bytes plus {} reserve; {} bytes are available after releasing the current cache",
+                next_size,
+                VRAM_RESERVE_BYTES,
+                features
+                    .free_vram_bytes
+                    .saturating_add(arena.main_size as u64)
+            )));
+        }
+        unsafe {
+            check(
+                cudaStreamSynchronize(self.state.stream),
+                "cache resize sync",
+            )?;
+            let previous_size = arena.main_size;
+            check(cudaFree(arena.main_dev), "old mutable cache free")?;
+            arena.main_dev = std::ptr::null_mut();
+            arena.main_size = 0;
+            let allocation = cudaMalloc(&mut arena.main_dev, next_size);
+            if allocation != CUDA_SUCCESS {
+                // Restore an empty allocation at the old geometry so the caller can replay.
+                let restore = cudaMalloc(&mut arena.main_dev, previous_size.max(1));
+                if restore == CUDA_SUCCESS {
+                    arena.main_size = previous_size;
+                    check(
+                        cudaMemsetAsync(arena.main_dev, 0, previous_size.max(1), self.state.stream),
+                        "restored cache clear",
+                    )?;
+                    check(
+                        cudaStreamSynchronize(self.state.stream),
+                        "restored cache sync",
+                    )?;
+                }
+                return Err(LlamaError::format(format!(
+                    "mutable cache allocation failed: {}; restored previous arena: {}",
+                    cuda_err_str(allocation),
+                    restore == CUDA_SUCCESS
+                )));
+            }
+            arena.main_size = next_size;
+            check(
+                cudaMemsetAsync(arena.main_dev, 0, next_size, self.state.stream),
+                "resized cache clear",
+            )?;
+            check(
+                cudaStreamSynchronize(self.state.stream),
+                "resized cache sync",
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn reserve_main_buffer_size(
@@ -794,7 +891,10 @@ impl Runtime {
             attention_key_count,
             n_seqs,
         )?;
-        let plan = plan_graph(&ctx, &decode)?;
+        let mut plan = plan_graph(&ctx, &decode)?;
+        if n_seqs > 1 && n_outputs == n_seqs && n_tokens / n_seqs > MMV_MAX_COLUMNS {
+            plan.sequence_columns = Some(n_tokens / n_seqs);
+        }
         if plan.required_size > ctx.mem_size() {
             return Err(LlamaError::format(format!(
                 "context out of memory allocating {} bytes for graph activations \
@@ -806,6 +906,7 @@ impl Runtime {
         // Official ggml_cuda_graph_check_compability (ggml-cuda.cu:2930)
         // captures cuBLAS GEMM. Scratch is reserved in execute_with_graph
         // before BeginCapture so cudaMalloc cannot ACCESS_VIOLATION.
+        let profiler = kernel_profile::KernelProfiler::new(&ctx, &plan, decode.result_logits)?;
         Ok(Compiled {
             state: self.state.clone(),
             arena: ArenaRef {
@@ -823,6 +924,9 @@ impl Runtime {
             graph_scratch_epoch: Cell::new(Default::default()),
             graph_disabled: Cell::new(false),
             graph_warmup: Cell::new(false),
+            attention_windows: RefCell::new(Vec::new()),
+            state_only: false,
+            profiler,
         })
     }
 
@@ -857,6 +961,8 @@ impl Runtime {
             arena: &arena_ref,
             ctx,
             plan: &plan,
+            attention_windows: &[],
+            profiler: None,
         };
         view.run(writes, wanted)
     }
@@ -913,7 +1019,10 @@ impl Runtime {
                 ),
                 "arena readback",
             )?;
-            check(cudaStreamSynchronize(self.state.stream), "arena readback sync")?;
+            check(
+                cudaStreamSynchronize(self.state.stream),
+                "arena readback sync",
+            )?;
         }
         Ok(out)
     }
@@ -942,12 +1051,7 @@ impl Runtime {
                     )));
                 }
                 check(
-                    cudaMemsetAsync(
-                        arena.ptr_at(offset, len)?,
-                        0,
-                        len,
-                        self.state.stream,
-                    ),
+                    cudaMemsetAsync(arena.ptr_at(offset, len)?, 0, len, self.state.stream),
                     "state reset",
                 )?;
             }
@@ -1036,6 +1140,8 @@ struct GraphPlan {
     fused_unary: usize,
     fused_ssm: usize,
     options: super::CudaGraphOptions,
+    // Keep CUDA GEMM arithmetic at the solo sequence column shape.
+    sequence_columns: Option<usize>,
 }
 
 fn resolve_root(tensors: &[Tensor], id: TensorId) -> Result<(TensorId, usize)> {
@@ -1123,10 +1229,7 @@ fn select_kernel(
                 ty => match quant_kind(ty) {
                     Some(kind) => KernelSel::GetRowsQuant(kind),
                     None => {
-                        return Err(unsupported_node(
-                            t,
-                            &format!("get_rows from {}", ty.name()),
-                        ))
+                        return Err(unsupported_node(t, &format!("get_rows from {}", ty.name())));
                     }
                 },
             }
@@ -1150,7 +1253,7 @@ fn select_kernel(
                     return Err(unsupported_node(
                         t,
                         &format!("set_rows into {}", other.name()),
-                    ))
+                    ));
                 }
             }
         }
@@ -1191,10 +1294,16 @@ fn select_kernel(
             // opposite of every one of those.
             if t.src[3].is_none() {
                 if k.desc.ty != TensorType::F32 || v.desc.ty != TensorType::F32 {
-                    return Err(unsupported_node(t, "maskless flash attention needs f32 K/V"));
+                    return Err(unsupported_node(
+                        t,
+                        "maskless flash attention needs f32 K/V",
+                    ));
                 }
                 if v.ne[0] != q.ne[0] {
-                    return Err(unsupported_node(t, "maskless flash attention needs Dv == D"));
+                    return Err(unsupported_node(
+                        t,
+                        "maskless flash attention needs Dv == D",
+                    ));
                 }
                 if !attn_head_dim_supported(q.ne[0]) {
                     return Err(unsupported_node(
@@ -1243,10 +1352,7 @@ fn select_kernel(
                 && v.nb[1] % 16 == 0
                 && v.nb[2] % 16 == 0;
             if q.ne[0] == 256 && v.ne[0] == 256 && aligned {
-                if q.ne[1] == 1
-                    && q.ne[3] == 1
-                    && !(gqa > 4 && k.ne[1] >= 8192)
-                {
+                if q.ne[1] == 1 && q.ne[3] == 1 && !(gqa > 4 && k.ne[1] >= 8192) {
                     KernelSel::FlashVec
                 } else if gqa % 2 == 0 {
                     // llama.cpp fattn.cu get_best_fattn_kernel: for D=256 on
@@ -1426,11 +1532,7 @@ fn select_kernel(
                         } else {
                             KernelSel::GemmF32
                         }
-                    } else if a_2d
-                        && a.is_contiguous()
-                        && b.is_contiguous()
-                        && t.is_contiguous()
-                    {
+                    } else if a_2d && a.is_contiguous() && b.is_contiguous() && t.is_contiguous() {
                         // One 2D weight against a contiguous batched
                         // activation: the batch axes are just more columns,
                         // so this is a single GEMM rather than N_batch
@@ -1477,7 +1579,7 @@ fn select_kernel(
             return Err(unsupported_node(
                 t,
                 &format!("op {other:?} has no CUDA kernel"),
-            ))
+            ));
         }
     })
 }
@@ -1515,7 +1617,12 @@ fn mmq_kind_ok(kind: i32) -> bool {
     unsafe { quant_kind_routes(kind) & ROUTE_MMQ != 0 }
 }
 
-fn tensor_used_elsewhere(tensors: &[Tensor], nodes: &[TensorId], id: TensorId, except: TensorId) -> bool {
+fn tensor_used_elsewhere(
+    tensors: &[Tensor],
+    nodes: &[TensorId],
+    id: TensorId,
+    except: TensorId,
+) -> bool {
     for &node_id in nodes {
         if node_id == except {
             continue;
@@ -1541,7 +1648,11 @@ fn next_compute(nodes: &[PlannedNode], from: usize) -> Option<usize> {
 // llama.cpp ggml_cuda_should_fuse_mul_mat_vec_q: MUL_MAT + MUL_MAT + GLU
 // with shared activations, same weight type/shape, SiLU/SwiGLU, M=1.
 // Evaluate: ggml-cuda.cu:3887-3921.
-fn fuse_mmvq_swiglu(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut [PlannedNode]) -> usize {
+fn fuse_mmvq_swiglu(
+    tensors: &[Tensor],
+    graph_nodes: &[TensorId],
+    nodes: &mut [PlannedNode],
+) -> usize {
     let mut fused = 0usize;
     let mut i = 0;
     while i < nodes.len() {
@@ -1627,7 +1738,11 @@ const UNARY_SOFTPLUS: i32 = 15;
 
 // llama.cpp ggml-cuda.cu:3371-3410 / 3994-4004: RMS_NORM + MUL (+ ADD).
 // Intermediate nodes must have a single use (ggml_can_fuse_ext n_uses==1).
-fn fuse_rms_norm_mul(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut [PlannedNode]) -> usize {
+fn fuse_rms_norm_mul(
+    tensors: &[Tensor],
+    graph_nodes: &[TensorId],
+    nodes: &mut [PlannedNode],
+) -> usize {
     let mut fused = 0usize;
     let mut i = 0;
     while i < nodes.len() {
@@ -1702,7 +1817,11 @@ fn fuse_rms_norm_mul(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut [
 }
 
 // llama.cpp ggml-cuda.cu:3425-3450 / 4012-4017: UNARY + MUL.
-fn fuse_unary_mul(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut [PlannedNode]) -> usize {
+fn fuse_unary_mul(
+    tensors: &[Tensor],
+    graph_nodes: &[TensorId],
+    nodes: &mut [PlannedNode],
+) -> usize {
     let mut fused = 0usize;
     let mut i = 0;
     while i < nodes.len() {
@@ -1769,7 +1888,11 @@ fn fuse_unary_mul(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut [Pla
 // audited without finding the mechanism, so the fusion stays opt-in
 // (MKLLM_ENABLE_SSM_SILU_FUSION=1) until the root cause is nailed; it only
 // saves one elementwise SiLU launch per recurrent layer.
-fn fuse_ssm_conv_silu(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut [PlannedNode]) -> usize {
+fn fuse_ssm_conv_silu(
+    tensors: &[Tensor],
+    graph_nodes: &[TensorId],
+    nodes: &mut [PlannedNode],
+) -> usize {
     let force_on = std::env::var_os("MKLLM_ENABLE_SSM_SILU_FUSION")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -1807,6 +1930,9 @@ fn fuse_ssm_conv_silu(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut 
     fused
 }
 
+// Multi-row SET_ROWS must retain its dynamic lane indices, even when all
+// resident rows are covered: scheduler order can permute the rows. Only a
+// single-row destination proves the memcpy mapping.
 // llama.cpp writes recurrent conv state with one CPY into a cache view
 // (qwen35.cpp:267-276, ggml-cuda.cu:2520). We still build CONT+SET_ROWS;
 // collapse that pair to the same single strided copy.
@@ -1837,7 +1963,7 @@ fn fuse_cont_set_rows(tensors: &[Tensor], graph_nodes: &[TensorId], nodes: &mut 
         }
         let src_elems = cont.ne.iter().product::<i64>();
         let dst_elems = set.ne.iter().product::<i64>();
-        if src_elems != dst_elems || src_elems <= 0 {
+        if src_elems != dst_elems || src_elems <= 0 || set.ne[1..].iter().product::<i64>() != 1 {
             i += 1;
             continue;
         }
@@ -1866,7 +1992,7 @@ fn fuse_set_rows_cpy(tensors: &[Tensor], nodes: &mut [PlannedNode]) {
         }
         let src_elems = src.ne.iter().product::<i64>();
         let dst_elems = set.ne.iter().product::<i64>();
-        if src_elems != dst_elems || src_elems <= 0 {
+        if src_elems != dst_elems || src_elems <= 0 || set.ne[1..].iter().product::<i64>() != 1 {
             continue;
         }
         node.kernel = KernelSel::CopyViewTo;
@@ -1875,7 +2001,12 @@ fn fuse_set_rows_cpy(tensors: &[Tensor], nodes: &mut [PlannedNode]) {
 
 fn plan_graph(ctx: &Context, decode: &HybridDecodeGraph) -> Result<GraphPlan> {
     let mut pinned = vec![decode.result_logits, decode.result_hidden];
-    pinned.extend(decode.moe_selected_experts.iter().map(|s| s.selected_experts));
+    pinned.extend(
+        decode
+            .moe_selected_experts
+            .iter()
+            .map(|s| s.selected_experts),
+    );
     pinned.extend(decode.state_updates.iter().copied());
     plan_raw_graph(
         ctx,
@@ -1931,7 +2062,10 @@ fn plan_raw_graph(
         def.entry(out_root).or_insert(index);
         // A node writing through a view also READS the root layout; keep
         // the root alive through this node.
-        last_use.insert(out_root, index.max(last_use.get(&out_root).copied().unwrap_or(0)));
+        last_use.insert(
+            out_root,
+            index.max(last_use.get(&out_root).copied().unwrap_or(0)),
+        );
     }
     let end = graph.nodes.len();
     for &pin in pinned {
@@ -1964,11 +2098,11 @@ fn plan_raw_graph(
     let mut planned: BTreeMap<TensorId, usize> = BTreeMap::new();
 
     let allocate = |root: TensorId,
-                        size: usize,
-                        free: &mut Vec<(usize, usize)>,
-                        cursor: &mut usize,
-                        max_end: &mut usize,
-                        planned: &mut BTreeMap<TensorId, usize>| {
+                    size: usize,
+                    free: &mut Vec<(usize, usize)>,
+                    cursor: &mut usize,
+                    max_end: &mut usize,
+                    planned: &mut BTreeMap<TensorId, usize>| {
         let size = align_up(size);
         // Best-fit over freed blocks.
         let mut best: Option<usize> = None;
@@ -2071,6 +2205,7 @@ fn plan_raw_graph(
         fused_unary,
         fused_ssm,
         options,
+        sequence_columns: None,
     })
 }
 
@@ -2140,6 +2275,8 @@ impl RawSession {
             arena: &self.arena,
             ctx,
             plan: &self.plan,
+            attention_windows: &[],
+            profiler: None,
         };
         view.run_borrowed(writes, wanted)
     }
@@ -2170,9 +2307,60 @@ pub(super) struct Compiled {
     // ggml-cuda.cu:4125-4133: first matching call is eager so cuBLAS can
     // allocate workspace; the next identical call is captured.
     graph_warmup: Cell<bool>,
+    attention_windows: RefCell<Vec<(usize, usize)>>,
+    state_only: bool,
+    profiler: Option<kernel_profile::KernelProfiler>,
 }
 
 impl Compiled {
+    pub(super) fn omit_intermediate_outputs(&mut self) -> Result<()> {
+        if self.state_only {
+            return Ok(());
+        }
+        if self.graph_warmup.get() || self.graph_exec.borrow().is_some() {
+            return Err(LlamaError::format(
+                "state-only pruning requires a fresh compiled graph",
+            ));
+        }
+        let mut graph = crate::Graph::new();
+        for &update in &self.decode.state_updates {
+            graph
+                .build_forward_expand(&self.ctx, update)
+                .map_err(LlamaError::format)?;
+        }
+        for cache in &self.decode.attention_cache_views {
+            for root in [cache.k_cache_view, cache.v_cache_view] {
+                graph
+                    .build_forward_expand(&self.ctx, root)
+                    .map_err(LlamaError::format)?;
+            }
+        }
+        // MTP hidden carry is retained even though this path does not consume logits.
+        for &id in &self.decode.graph.nodes {
+            if self.ctx.tensor(id).and_then(|t| t.name())
+                == Some("hybrid_decode.hidden_carry_update")
+            {
+                graph
+                    .build_forward_expand(&self.ctx, id)
+                    .map_err(LlamaError::format)?;
+            }
+        }
+        // Layout upload/validation keeps the same inputs, including unused output ids.
+        for &id in &self.decode.graph.leafs {
+            if !graph.leafs.contains(&id) {
+                graph.leafs.push(id);
+            }
+        }
+        let columns = self.plan.sequence_columns;
+        self.decode.graph = graph;
+        self.plan = plan_graph(&self.ctx, &self.decode)?;
+        self.plan.sequence_columns = columns;
+        self.profiler =
+            kernel_profile::KernelProfiler::new(&self.ctx, &self.plan, self.decode.result_logits)?;
+        self.state_only = true;
+        Ok(())
+    }
+
     pub(super) fn decode(&self) -> &HybridDecodeGraph {
         &self.decode
     }
@@ -2184,34 +2372,86 @@ impl Compiled {
         capture_hidden: bool,
         skip_logits_readback: bool,
     ) -> Result<HybridDecodeRun> {
+        if self.state_only && (capture_hidden || !skip_logits_readback) {
+            return Err(LlamaError::format(
+                "state-only prefill cannot return uncomputed outputs",
+            ));
+        }
         let split = host_split_enabled();
         let t_wall = split.then(Instant::now);
         let t_pre = split.then(Instant::now);
         validate_hybrid_decode_layout(&self.ctx, &self.spec, &self.decode, layout)?;
-        let writes = build_hybrid_decode_writes(&self.ctx, &self.spec, &self.decode, input, layout)?;
+        let writes =
+            build_hybrid_decode_writes(&self.ctx, &self.spec, &self.decode, input, layout)?;
         let host_pre_ms = t_pre
             .map(|start| start.elapsed().as_secs_f64() * 1e3)
             .unwrap_or(0.0);
         let write_bytes: u64 = writes.iter().map(|(_, bytes)| bytes.len() as u64).sum();
 
+        let windows = if let Some(chunk) = self.plan.sequence_columns {
+            layout
+                .attention_write_indices
+                .chunks_exact(chunk)
+                .enumerate()
+                .map(|(index, rows)| {
+                    let base = layout
+                        .attention_key_lower_bounds
+                        .get(index * chunk)
+                        .copied()
+                        .unwrap_or(0) as usize;
+                    let end = rows[chunk - 1] as usize + 1;
+                    (
+                        base,
+                        (end - base)
+                            .next_multiple_of(256)
+                            .min(layout.attention_key_count - base),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if *self.attention_windows.borrow() != windows {
+            check(
+                unsafe { cudaStreamSynchronize(self.state.stream) },
+                "attention window recapture drain",
+            )?;
+            *self.graph_exec.borrow_mut() = None;
+            *self.attention_windows.borrow_mut() = windows.clone();
+        }
         let view = ExecView {
             state: &self.state,
             arena: &self.arena,
             ctx: &self.ctx,
             plan: &self.plan,
+            attention_windows: &windows,
+            profiler: self.profiler.as_ref(),
         };
         let mut wanted = vec![self.decode.result_logits];
         if capture_hidden {
             wanted.push(self.decode.result_hidden);
         }
         let skip_logits = !capture_hidden && skip_logits_readback;
-        let wanted_read = if skip_logits { &[][..] } else { wanted.as_slice() };
+        let wanted_read = if skip_logits {
+            &[][..]
+        } else {
+            wanted.as_slice()
+        };
         let outputs = if self.graph_disabled.get() {
             view.run(&writes, wanted_read)?
         } else {
             Self::execute_with_graph(self, &view, &writes, wanted_read)?
         };
 
+        if let Some(profile) = &self.profiler {
+            profile.report(
+                &self.ctx,
+                &self.plan,
+                layout.positions.len(),
+                layout.recurrent_state_rows.len().max(1),
+                self.state_only,
+            )?;
+        }
         if skip_logits {
             if split {
                 let wall_ms = t_wall
@@ -2320,18 +2560,12 @@ impl Compiled {
             let guard = self.graph_exec.borrow();
             if let Some(exec) = guard.as_ref() {
                 if can_events {
-                    check(
-                        unsafe { cudaEventRecord(ev0, stream) },
-                        "host split ev0",
-                    )?;
+                    check(unsafe { cudaEventRecord(ev0, stream) }, "host split ev0")?;
                 }
                 exec.launch(stream)
                     .map_err(|err| LlamaError::format(format!("cuda graph launch: {err}")))?;
                 if can_events {
-                    check(
-                        unsafe { cudaEventRecord(ev1, stream) },
-                        "host split ev1",
-                    )?;
+                    check(unsafe { cudaEventRecord(ev1, stream) }, "host split ev1")?;
                 }
                 true
             } else {
@@ -2352,8 +2586,9 @@ impl Compiled {
                 self.state.last_q81_src.set(std::ptr::null());
                 self.state.last_q81_k.set(0);
                 self.state.last_q81_m.set(0);
-                begin_stream_capture(stream, CUDA_STREAM_CAPTURE_MODE_RELAXED)
-                    .map_err(|err| LlamaError::format(format!("cuda graph begin capture: {err}")))?;
+                begin_stream_capture(stream, CUDA_STREAM_CAPTURE_MODE_RELAXED).map_err(|err| {
+                    LlamaError::format(format!("cuda graph begin capture: {err}"))
+                })?;
                 // Refuses a scratch realloc for as long as the capture is open
                 // (see `Scratch::ensure`); cleared on every exit path.
                 let capture_guard = GraphCaptureGuard::open();
@@ -2474,6 +2709,8 @@ struct ExecView<'a> {
     arena: &'a ArenaRef,
     ctx: &'a Context,
     plan: &'a GraphPlan,
+    attention_windows: &'a [(usize, usize)],
+    profiler: Option<&'a kernel_profile::KernelProfiler>,
 }
 
 impl ExecView<'_> {
@@ -2498,11 +2735,11 @@ impl ExecView<'_> {
         // llama.cpp host inputs live in cudaMallocHost buffers
         // (ggml-cuda.cu:1147). Pageable Vec H2D is a WDDM bounce; stage
         // through the same pinned host scratch used for logits D2H.
-        let pinned = self
-            .state
-            .scratch_host
-            .borrow_mut()
-            .ensure(total, stream, "pinned input host")?;
+        let pinned =
+            self.state
+                .scratch_host
+                .borrow_mut()
+                .ensure(total, stream, "pinned input host")?;
         unsafe {
             // The same pinned buffer carried the previous step's staged
             // inputs / logits; overwriting it is only safe once every queued
@@ -2513,11 +2750,7 @@ impl ExecView<'_> {
             let mut cursor = 0usize;
             for (_, bytes) in writes {
                 if !bytes.is_empty() {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        pinned.add(cursor),
-                        bytes.len(),
-                    );
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), pinned.add(cursor), bytes.len());
                     cursor += bytes.len();
                 }
             }
@@ -2558,8 +2791,14 @@ impl ExecView<'_> {
         self.state.last_q81_k.set(0);
         self.state.last_q81_m.set(0);
         for index in 0..self.plan.nodes.len() {
+            if let Some(profile) = self.profiler {
+                profile.begin_node(index, self.state.stream)?;
+            }
             self.dispatch_node(index)
                 .map_err(|err| LlamaError::format(format!("node {index}: {err:?}")))?;
+            if let Some(profile) = self.profiler {
+                profile.end_node(index, self.state.stream)?;
+            }
         }
         Ok(())
     }
@@ -2573,18 +2812,13 @@ impl ExecView<'_> {
         let mut outputs: BTreeMap<TensorId, Vec<u8>> = BTreeMap::new();
         let total: usize = wanted
             .iter()
-            .map(|&tensor_id| {
-                self.ctx
-                    .tensor(tensor_id)
-                    .map(|t| t.nbytes())
-                    .unwrap_or(0)
-            })
+            .map(|&tensor_id| self.ctx.tensor(tensor_id).map(|t| t.nbytes()).unwrap_or(0))
             .sum();
-        let pinned = self
-            .state
-            .scratch_host
-            .borrow_mut()
-            .ensure(total.max(1), stream, "pinned logits host")?;
+        let pinned = self.state.scratch_host.borrow_mut().ensure(
+            total.max(1),
+            stream,
+            "pinned logits host",
+        )?;
         unsafe {
             let mut cursor = 0usize;
             for &tensor_id in wanted {
@@ -2655,9 +2889,11 @@ impl ExecView<'_> {
     }
 
     fn binding(&self, tensor_id: TensorId) -> Result<usize> {
-        self.plan.bindings.get(&tensor_id).copied().ok_or_else(|| {
-            LlamaError::format(format!("tensor {tensor_id} has no device binding"))
-        })
+        self.plan
+            .bindings
+            .get(&tensor_id)
+            .copied()
+            .ok_or_else(|| LlamaError::format(format!("tensor {tensor_id} has no device binding")))
     }
 
     fn tensor(&self, id: TensorId) -> Result<&Tensor> {
@@ -2667,8 +2903,7 @@ impl ExecView<'_> {
     }
 
     fn src_id(&self, t: &Tensor, index: usize) -> Result<TensorId> {
-        t.src[index]
-            .ok_or_else(|| LlamaError::format(format!("node is missing src{index}")))
+        t.src[index].ok_or_else(|| LlamaError::format(format!("node is missing src{index}")))
     }
 
     fn ptr_of(&self, id: TensorId) -> Result<*mut c_void> {
@@ -2693,9 +2928,8 @@ impl ExecView<'_> {
                     // (qwen35.cpp:276). S-state SET_ROWS src is already
                     // the view (qwen35.cpp:346).
                     let src_id = match mid.op {
-                        Op::Cont | Op::Cpy | Op::Dup => mid.src[0].ok_or_else(|| {
-                            LlamaError::format("fused cpy missing view source")
-                        })?,
+                        Op::Cont | Op::Cpy | Op::Dup => mid.src[0]
+                            .ok_or_else(|| LlamaError::format("fused cpy missing view source"))?,
                         _ => mid_id,
                     };
                     (&tensors[src_id], self.ptr_of(src_id)?)
@@ -2773,8 +3007,8 @@ impl ExecView<'_> {
                         break;
                     }
                 }
-                let axis = axis
-                    .ok_or_else(|| LlamaError::format("concat axis could not be derived"))?;
+                let axis =
+                    axis.ok_or_else(|| LlamaError::format("concat axis could not be derived"))?;
                 for (part, part_id) in [(&a, a_id), (&b, b_id)] {
                     let dst_extra = if std::ptr::eq(part, &b) {
                         a.ne[axis] as usize * t.nb[axis]
@@ -2919,38 +3153,55 @@ impl ExecView<'_> {
                     .scratch_acts
                     .borrow_mut()
                     .ensure(fixup_bytes.max(1), "fattn mma fixup")?;
-                check(
-                    unsafe {
-                        fattn_mma_f16(
-                            self.ptr_of(q_id)?,
-                            self.ptr_of(k_id)?,
-                            self.ptr_of(v_id)?,
-                            self.ptr_of(m_id)?,
-                            self.ptr_of(node_id)?,
-                            q.ne[0] as i32,
-                            v.ne[0] as i32,
-                            k.ne[1] as i32,
-                            q.ne[1] as i32,
-                            q.ne[2] as i32,
-                            k.ne[2] as i32,
-                            scale,
-                            q.nb[1],
-                            q.nb[2],
-                            k.nb[1],
-                            k.nb[2],
-                            v.nb[1],
-                            v.nb[2],
-                            mask.nb[1],
-                            t.nb[1],
-                            t.nb[2],
-                            nsm,
-                            cc,
-                            scratch as *mut f32,
-                            stream,
-                        )
-                    },
-                    "fattn_mma",
-                )
+                let fallback = [(0, k.ne[1] as usize)];
+                let windows = if self.attention_windows.is_empty() {
+                    &fallback[..]
+                } else {
+                    self.attention_windows
+                };
+                let queries = q.ne[1] as usize / windows.len();
+                for (lane, &(base, count)) in windows.iter().enumerate() {
+                    let column = lane * queries;
+                    check(
+                        unsafe {
+                            fattn_mma_f16(
+                                (self.ptr_of(q_id)? as *const u8).add(column * q.nb[1])
+                                    as *const c_void,
+                                (self.ptr_of(k_id)? as *const u8).add(base * k.nb[1])
+                                    as *const c_void,
+                                (self.ptr_of(v_id)? as *const u8).add(base * v.nb[1])
+                                    as *const c_void,
+                                (self.ptr_of(m_id)? as *const u8)
+                                    .add(column * mask.nb[1] + base * mask.nb[0])
+                                    as *const c_void,
+                                (self.ptr_of(node_id)? as *mut u8).add(column * t.nb[2])
+                                    as *mut c_void,
+                                q.ne[0] as i32,
+                                v.ne[0] as i32,
+                                count as i32,
+                                queries as i32,
+                                q.ne[2] as i32,
+                                k.ne[2] as i32,
+                                scale,
+                                q.nb[1],
+                                q.nb[2],
+                                k.nb[1],
+                                k.nb[2],
+                                v.nb[1],
+                                v.nb[2],
+                                mask.nb[1],
+                                t.nb[1],
+                                t.nb[2],
+                                nsm,
+                                cc,
+                                scratch as *mut f32,
+                                stream,
+                            )
+                        },
+                        "fattn_mma",
+                    )?;
+                }
+                Ok(())
             }
             KernelSel::FlashVec => {
                 let q_id = self.src_id(&t, 0)?;
@@ -2964,8 +3215,7 @@ impl ExecView<'_> {
                 let scale = t.op_param_f32(0);
                 let nsm = i32::try_from(self.state.features.sm_count.max(1))
                     .map_err(|_| LlamaError::format("fattn vec nsm exceeds i32"))?;
-                let tmp_bytes =
-                    fattn_vec_tmp_bytes(q.ne[1] as i32, q.ne[2] as i32, k.ne[1] as i32);
+                let tmp_bytes = fattn_vec_tmp_bytes(q.ne[1] as i32, q.ne[2] as i32, k.ne[1] as i32);
                 let scratch = self
                     .state
                     .scratch_acts
@@ -3291,9 +3541,7 @@ impl ExecView<'_> {
                     "rope_vision",
                 )
             }
-            KernelSel::NormMul { add } => {
-                self.rms_norm_mul(&t, tensors, add)
-            }
+            KernelSel::NormMul { add } => self.rms_norm_mul(&t, tensors, add),
             KernelSel::RopeMulti => {
                 let s_id = self.src_id(&t, 0)?;
                 let pos_id = self.src_id(&t, 1)?;
@@ -3387,9 +3635,8 @@ impl ExecView<'_> {
                     .find(|&id| id != unary_id)
                     .ok_or_else(|| LlamaError::format("fused unary_mul missing other"))?;
                 let unary = &tensors[unary_id];
-                let unary_src_id = unary.src[0].ok_or_else(|| {
-                    LlamaError::format("fused unary_mul missing unary src")
-                })?;
+                let unary_src_id = unary.src[0]
+                    .ok_or_else(|| LlamaError::format("fused unary_mul missing unary src"))?;
                 let unary_src = &tensors[unary_src_id];
                 let other = &tensors[other_id];
                 let n = unary_src.ne[0] as i32;
@@ -3468,9 +3715,7 @@ impl ExecView<'_> {
                     "binary",
                 )
             }
-            KernelSel::MmvqFusedSwiglu { kind } => {
-                self.mmv_quant_q81_swiglu(&t, kind)
-            }
+            KernelSel::MmvqFusedSwiglu { kind } => self.mmv_quant_q81_swiglu(&t, kind),
             KernelSel::MmvQuant(kind) => {
                 let a_id = self.src_id(&t, 0)?;
                 let b_id = self.src_id(&t, 1)?;
@@ -3604,26 +3849,34 @@ impl ExecView<'_> {
                 let (m, k) = (a.ne[1] as i32, a.ne[0] as i32);
                 let alpha = 1.0f32;
                 let beta = 0.0f32;
-                let status = unsafe {
-                    cublasSgemm_v2(
-                        self.state.blas,
-                        CUBLAS_OP_T,
-                        CUBLAS_OP_N,
-                        m,
-                        n,
-                        k,
-                        &alpha,
-                        self.ptr_of(a_id)? as *const f32,
-                        k,
-                        self.ptr_of(b_id)? as *const f32,
-                        k,
-                        &beta,
-                        self.ptr_of(node_id)? as *mut f32,
-                        m,
-                    )
-                };
-                if status != CUBLAS_STATUS_SUCCESS {
-                    return Err(LlamaError::format(format!("cublas sgemm failed: {status}")));
+                let columns = self
+                    .plan
+                    .sequence_columns
+                    .filter(|chunk| n as usize >= *chunk)
+                    .unwrap_or(n as usize);
+                for column in (0..n as usize).step_by(columns) {
+                    let count = columns.min(n as usize - column);
+                    let status = unsafe {
+                        cublasSgemm_v2(
+                            self.state.blas,
+                            CUBLAS_OP_T,
+                            CUBLAS_OP_N,
+                            m,
+                            count as i32,
+                            k,
+                            &alpha,
+                            self.ptr_of(a_id)? as *const f32,
+                            k,
+                            (self.ptr_of(b_id)? as *const f32).add(column * k as usize),
+                            k,
+                            &beta,
+                            (self.ptr_of(node_id)? as *mut f32).add(column * m as usize),
+                            m,
+                        )
+                    };
+                    if status != CUBLAS_STATUS_SUCCESS {
+                        return Err(LlamaError::format(format!("cublas sgemm failed: {status}")));
+                    }
                 }
                 Ok(())
             }
@@ -3705,9 +3958,7 @@ impl ExecView<'_> {
                 }
                 Ok(())
             }
-            KernelSel::GemmQuant(kind) => {
-                self.gemm_quant(&t, kind)
-            }
+            KernelSel::GemmQuant(kind) => self.gemm_quant(&t, kind),
             KernelSel::SsmConv | KernelSel::SsmConvSilu => {
                 self.ssm_conv(&t, tensors, matches!(kernel, KernelSel::SsmConvSilu))
             }
@@ -3796,7 +4047,11 @@ impl ExecView<'_> {
                 .copied()
                 .find(|&id| id != rms_id)
                 .ok_or_else(|| LlamaError::format("fused rms_norm_mul_add missing scale"))?;
-            (&tensors[rms_id], &tensors[mul_other], Some(&tensors[add_other]))
+            (
+                &tensors[rms_id],
+                &tensors[mul_other],
+                Some(&tensors[add_other]),
+            )
         } else {
             let rms_id = t
                 .src
@@ -3821,7 +4076,12 @@ impl ExecView<'_> {
             Some(add_t) => (
                 self.ptr_of(add_t.id)?,
                 [add_t.nb[1], add_t.nb[2], add_t.nb[3]],
-                [add_t.ne[0] as i32, add_t.ne[1] as i32, add_t.ne[2] as i32, add_t.ne[3] as i32],
+                [
+                    add_t.ne[0] as i32,
+                    add_t.ne[1] as i32,
+                    add_t.ne[2] as i32,
+                    add_t.ne[3] as i32,
+                ],
             ),
             None => (std::ptr::null_mut(), [0, 0, 0], [0, 0, 0, 0]),
         };
@@ -3860,7 +4120,11 @@ impl ExecView<'_> {
                     stream,
                 )
             },
-            if add { "rms_norm_mul_add" } else { "rms_norm_mul" },
+            if add {
+                "rms_norm_mul_add"
+            } else {
+                "rms_norm_mul"
+            },
         )
     }
 
@@ -3907,15 +4171,12 @@ impl ExecView<'_> {
         let up_mm_id = self.src_id(t, 1)?;
         let gate_mm = &tensors[gate_mm_id];
         let up_mm = &tensors[up_mm_id];
-        let gate_w = gate_mm.src[0].ok_or_else(|| {
-            LlamaError::format("fused mmvq missing gate weight")
-        })?;
-        let up_w = up_mm.src[0].ok_or_else(|| {
-            LlamaError::format("fused mmvq missing up weight")
-        })?;
-        let act_id = up_mm.src[1].ok_or_else(|| {
-            LlamaError::format("fused mmvq missing activations")
-        })?;
+        let gate_w =
+            gate_mm.src[0].ok_or_else(|| LlamaError::format("fused mmvq missing gate weight"))?;
+        let up_w =
+            up_mm.src[0].ok_or_else(|| LlamaError::format("fused mmvq missing up weight"))?;
+        let act_id =
+            up_mm.src[1].ok_or_else(|| LlamaError::format("fused mmvq missing activations"))?;
         let gate_w_t = &tensors[gate_w];
         let up_w_t = &tensors[up_w];
         let act = &tensors[act_id];
@@ -4142,7 +4403,11 @@ impl ExecView<'_> {
         let ds4 = unsafe { quant_kind_mmq_ds4(kind) };
         match ds4 {
             1 | 0 => {}
-            _ => return Err(LlamaError::unsupported(format!("no MMQ layout for kind {kind}"))),
+            _ => {
+                return Err(LlamaError::unsupported(format!(
+                    "no MMQ layout for kind {kind}"
+                )));
+            }
         }
         check(
             unsafe {
@@ -4265,7 +4530,11 @@ impl ExecView<'_> {
             && unsafe { quant_kind_mmq_ds4(kind) } >= 0
             && blk_bytes > 0
             && per_256 > 0;
-        let row_blocks = if per_256 > 0 { (k / 256) * (per_256 / blk_bytes) } else { 0 };
+        let row_blocks = if per_256 > 0 {
+            (k / 256) * (per_256 / blk_bytes)
+        } else {
+            0
+        };
         // mmq's stride_row_x counts blocks, not bytes, so any row stride that
         // is a whole number of blocks and long enough works — the canonical
         // packing (nb[1] == row_bytes) is just the common case of that.
@@ -4273,7 +4542,8 @@ impl ExecView<'_> {
             && a.nb[0] == blk_bytes
             && a.nb[1] % blk_bytes == 0
             && a.nb[1] / blk_bytes >= row_blocks;
-        let mmq_ok = has_mmq
+        let mmq_ok = self.plan.sequence_columns.is_none()
+            && has_mmq
             && cc.0 >= 8
             && (k % 256) == 0
             && m >= 128
@@ -4287,21 +4557,16 @@ impl ExecView<'_> {
             && layout_ok
             && t.nb[1] / 4 >= n;
         if mmq_ok {
-            return self.gemm_quant_mmq_j128(
-                t,
-                kind,
-                k,
-                n,
-                m,
-                a.nb[1] / blk_bytes,
-                act_stride,
-            );
+            return self.gemm_quant_mmq_j128(t, kind, k, n, m, a.nb[1] / blk_bytes, act_stride);
         }
 
         // Everything else falls through to dequant-slab + cuBLAS below, which
         // now covers the IQ kinds too (mkllm_dequant_rows_bf16 -> iq_convert).
 
         // Activations f32 -> bf16 once.
+        if let Some(profile) = self.profiler {
+            profile.begin_quant(t.id, 0, stream)?;
+        }
         let act_bytes = k * m * 2;
         let act_ptr = self
             .state
@@ -4323,6 +4588,10 @@ impl ExecView<'_> {
             "activation cast",
         )?;
 
+        if let Some(profile) = self.profiler {
+            profile.end_quant(t.id, 0, stream)?;
+        }
+
         // Row-slab loop: dequant a bounded slab to bf16, GEMM into the
         // output row range, reuse the slab. Peak transient = one slab.
         let slab_rows = (GEMM_SLAB_BYTES / (k * 2)).clamp(1, n);
@@ -4334,8 +4603,12 @@ impl ExecView<'_> {
         let a_base = self.ptr_of(a_id)?;
         let d_base = self.ptr_of(t.id)?;
         let mut r0 = 0usize;
+        let mut profile_slab = 0usize;
         while r0 < n {
             let rc = slab_rows.min(n - r0);
+            if let Some(profile) = self.profiler {
+                profile.begin_quant(t.id, 1 + profile_slab * 2, stream)?;
+            }
             check(
                 unsafe {
                     dequant_rows_bf16(
@@ -4350,38 +4623,112 @@ impl ExecView<'_> {
                 },
                 "slab dequant",
             )?;
+            if let Some(profile) = self.profiler {
+                profile.end_quant(t.id, 1 + profile_slab * 2, stream)?;
+                profile.begin_quant(t.id, 2 + profile_slab * 2, stream)?;
+            }
             let alpha = 1.0f32;
             let beta_scalar = 0.0f32;
-            let status = unsafe {
-                cublasGemmEx(
-                    self.state.blas,
-                    CUBLAS_OP_T,
-                    CUBLAS_OP_N,
-                    rc as i32,
-                    m as i32,
-                    k as i32,
-                    &alpha as *const f32 as *const c_void,
-                    slab_ptr,
-                    CUDA_R_16BF,
-                    k as i32,
-                    act_ptr,
-                    CUDA_R_16BF,
-                    k as i32,
-                    &beta_scalar as *const f32 as *const c_void,
-                    (d_base as *mut f32).add(r0) as *mut c_void,
-                    CUDA_R_32F,
-                    n as i32,
-                    CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                )
-            };
-            if status != CUBLAS_STATUS_SUCCESS {
-                return Err(LlamaError::format(format!(
-                    "cublas quantized GEMM failed: {status}"
-                )));
+            // Dequantize the weight slab once, then apply it to each request
+            // at its solo column width. cuBLAS shape changes otherwise alter
+            // BF16 rounding enough to move final decision logits.
+            let columns = self
+                .plan
+                .sequence_columns
+                .filter(|chunk| m >= *chunk)
+                .unwrap_or(m);
+            for column in (0..m).step_by(columns) {
+                let count = columns.min(m - column);
+                let status = unsafe {
+                    cublasGemmEx(
+                        self.state.blas,
+                        CUBLAS_OP_T,
+                        CUBLAS_OP_N,
+                        rc as i32,
+                        count as i32,
+                        k as i32,
+                        &alpha as *const f32 as *const c_void,
+                        slab_ptr,
+                        CUDA_R_16BF,
+                        k as i32,
+                        (act_ptr as *const u16).add(column * k) as *const c_void,
+                        CUDA_R_16BF,
+                        k as i32,
+                        &beta_scalar as *const f32 as *const c_void,
+                        (d_base as *mut f32).add(r0 + column * n) as *mut c_void,
+                        CUDA_R_32F,
+                        n as i32,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                };
+                if status != CUBLAS_STATUS_SUCCESS {
+                    return Err(LlamaError::format(format!(
+                        "cublas quantized GEMM failed: {status}"
+                    )));
+                }
             }
+            if let Some(profile) = self.profiler {
+                profile.end_quant(t.id, 2 + profile_slab * 2, stream)?;
+            }
+            profile_slab += 1;
             r0 += rc;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recurrent_row_copy_tests {
+    use super::*;
+    use crate::{BufferUsage, InitParams};
+    #[test]
+    fn dynamic_multi_lane_cache_rows_keep_indexed_writes() {
+        for width in [1, 2, 3] {
+            let mut ctx = Context::new(InitParams {
+                mem_size: 4096,
+                mem_buffer: None,
+                no_alloc: true,
+            });
+            let dst = ctx
+                .new_tensor_2d(TensorType::F32, 8, width, BufferUsage::State)
+                .unwrap();
+            let src = ctx
+                .new_tensor_2d(TensorType::F32, 8, width, BufferUsage::Activations)
+                .unwrap();
+            let rows = ctx
+                .new_tensor_1d(TensorType::I32, width, BufferUsage::Activations)
+                .unwrap();
+            let set = ctx.set_rows(dst, src, rows, BufferUsage::State).unwrap();
+            let mut nodes = vec![PlannedNode {
+                node_id: set,
+                kernel: KernelSel::SetRows { f16: false },
+            }];
+            fuse_set_rows_cpy(ctx.tensors(), &mut nodes);
+            if width == 1 {
+                assert!(matches!(nodes[0].kernel, KernelSel::CopyViewTo));
+            } else {
+                assert!(matches!(nodes[0].kernel, KernelSel::SetRows { f16: false }));
+            }
+            let cont = ctx.cont(src).unwrap();
+            let set = ctx.set_rows(dst, cont, rows, BufferUsage::State).unwrap();
+            let mut nodes = vec![
+                PlannedNode {
+                    node_id: cont,
+                    kernel: KernelSel::CopyStrided,
+                },
+                PlannedNode {
+                    node_id: set,
+                    kernel: KernelSel::SetRows { f16: false },
+                },
+            ];
+            fuse_cont_set_rows(ctx.tensors(), &[cont, set], &mut nodes);
+            if width == 1 {
+                assert!(matches!(nodes[1].kernel, KernelSel::CopyViewTo));
+            } else {
+                assert!(matches!(nodes[0].kernel, KernelSel::CopyStrided));
+                assert!(matches!(nodes[1].kernel, KernelSel::SetRows { f16: false }));
+            }
+        }
     }
 }

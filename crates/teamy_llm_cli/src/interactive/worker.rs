@@ -1,7 +1,9 @@
-//! Resident inference runs in a captured child; this process never owns the terminal.
+//! Local inference or daemon transport runs in a captured child without terminal ownership.
 //! One blocking job owns every runtime, and cancellation never starts overlapping
-//! GPU work. The parent restarts this child on a mode change: dropping runtime
-//! references alone cannot guarantee release of process-global CUDA memory pools.
+//! GPU work. Local managed Qwen prompts and decisions share one resident language
+//! service. Other mode changes restart this child: dropping runtime references
+//! alone cannot guarantee release of process-global CUDA memory pools.
+//! Daemon relay children retain no numerical runtimes and stay alive across modes.
 use std::io::{self, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,7 +22,43 @@ use super::protocol::{
 use crate::cli::decide::DecisionEngine;
 
 pub async fn run_worker(service: TeamyLlmService, cancellation: CancellationToken) -> Result<()> {
-    run_worker_with_io(service, cancellation, io::stdin(), io::stdout()).await
+    let daemon_address = worker_daemon_address()?;
+    let _runner = if daemon_address.is_none() {
+        match crate::runner_lock::RunnerLock::acquire() {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                // Essential startup failures travel over the protocol regardless
+                // of the parent's log filters; no path or raw OS error is sent.
+                ReplyWriter(Arc::new(Mutex::new(io::stdout())))
+                    .send(0, WorkerEvent::StartupFailed { kind: error })?;
+                return Err(error.into());
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(guard) = _runner {
+        guard.retain_until_process_exit();
+    }
+    run_worker_with_io_routed(
+        service,
+        cancellation,
+        io::stdin(),
+        io::stdout(),
+        daemon_address,
+    )
+    .await
+}
+
+fn worker_daemon_address() -> Result<Option<String>> {
+    match std::env::var("TEAMY_LLM_WORKER_DAEMON_ADDRESS") {
+        Ok(address) => {
+            crate::cli::serve::validate_local_address(&address)?;
+            Ok(Some(address))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct ResidentDecision {
@@ -34,13 +72,25 @@ struct ResidentDecision {
 struct RuntimeState {
     prompt: Option<TeamyLlmService>,
     decision: Option<ResidentDecision>,
+    daemon_address: Option<String>,
 }
 impl RuntimeState {
     fn new(service: TeamyLlmService) -> Self {
         Self {
             prompt: Some(service),
             decision: None,
+            daemon_address: None,
         }
+    }
+
+    fn for_route(service: TeamyLlmService, daemon_address: Option<String>) -> Self {
+        let mut state = Self::new(service);
+        if daemon_address.is_some() {
+            // A relay owns no model references; inference stays in the server.
+            state.prompt = None;
+        }
+        state.daemon_address = daemon_address;
+        state
     }
 
     fn request_token(&self, action: &WorkerAction) -> CancellationToken {
@@ -137,6 +187,7 @@ fn spawn_reader<R: Read + Send + 'static>(reader: R) -> Result<mpsc::Receiver<In
     Ok(receiver)
 }
 
+#[cfg(test)]
 async fn run_worker_with_io<R, W>(
     service: TeamyLlmService,
     cancellation: CancellationToken,
@@ -147,10 +198,24 @@ where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
 {
+    run_worker_with_io_routed(service, cancellation, reader, writer, None).await
+}
+
+async fn run_worker_with_io_routed<R, W>(
+    service: TeamyLlmService,
+    cancellation: CancellationToken,
+    reader: R,
+    writer: W,
+    daemon_address: Option<String>,
+) -> Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
     let mut input = spawn_reader(reader)?;
     let replies = ReplyWriter(Arc::new(Mutex::new(writer)));
     replies.send(0, WorkerEvent::Ready)?;
-    let mut state = Some(RuntimeState::new(service));
+    let mut state = Some(RuntimeState::for_route(service, daemon_address));
     let mut active: Option<ActiveJob> = None;
     let mut stopping = false;
     let mut terminal_error: Option<eyre::Report> = None;
@@ -265,65 +330,107 @@ fn run_job<W: Write>(
     replies: ReplyWriter<W>,
 ) -> JobFinished {
     let started = Instant::now();
-    let result: Result<String> = (|| match action {
-        WorkerAction::Prompt { request } => {
-            // No service clone escapes this job. Drop opposite runtime references
-            // defensively; the parent restarts the process for actual mode changes.
-            state.decision = None;
-            cancellation.bail_if_cancelled()?;
-            if state.prompt.is_none() {
-                state.prompt = Some(TeamyLlmService::from_default_dirs()?);
-            }
-            let service = state.prompt.as_ref().expect("prompt service");
-            let mut sink = |event: GenerateEvent| -> std::result::Result<(), ServiceError> {
-                if let GenerateEvent::Token { text, .. } = event {
-                    replies
-                        .send(id, WorkerEvent::Token { text })
-                        .map_err(|error| {
-                            ServiceError::new(
-                                ServiceErrorKind::Internal,
-                                format!("worker token output failed: {error:#}"),
-                            )
-                        })?;
-                }
-                Ok(())
-            };
-            let result = service.generate_with_cancellation(
-                request,
-                Some(cancellation.clone()),
-                &mut sink,
-            )?;
-            Ok(facet_json::to_string(&result)?)
+    let result: Result<String> = (|| {
+        if let Some(address) = state.daemon_address.as_deref() {
+            let runtime = tokio::runtime::Handle::try_current()
+                .wrap_err("daemon relay requires the worker Tokio runtime")?;
+            return runtime.block_on(run_remote_job(
+                address,
+                id,
+                action,
+                cancellation.clone(),
+                replies.clone(),
+            ));
         }
-        WorkerAction::Decide {
-            config,
-            request_json,
-        } => {
-            // Drop Qwen runtime references before constructing a Julia engine.
-            // The parent restarts on mode changes to release global CUDA pools.
-            state.prompt = None;
-            cancellation.bail_if_cancelled()?;
-            if state.decision.as_ref().is_none_or(|resident| {
-                resident.config != config || resident.cancellation.is_cancelled()
-            }) {
+        match action {
+            WorkerAction::Prompt { request } => {
+                // No service clone escapes this job. Drop opposite runtime references
+                // defensively; the parent restarts when changing local backends.
                 state.decision = None;
-                let engine = DecisionEngine::new(config.clone().into_cli()?)?;
-                state.decision = Some(ResidentDecision {
-                    config,
-                    engine,
-                    cancellation: cancellation.clone(),
-                });
+                crate::bail_if_cancelled(&cancellation)?;
+                if state.prompt.is_none() {
+                    state.prompt = Some(TeamyLlmService::from_default_dirs()?);
+                }
+                let service = state.prompt.as_ref().expect("prompt service");
+                let mut sink = |event: GenerateEvent| -> std::result::Result<(), ServiceError> {
+                    if let GenerateEvent::Token { text, .. } = event {
+                        replies
+                            .send(id, WorkerEvent::Token { text })
+                            .map_err(|error| {
+                                ServiceError::new(
+                                    ServiceErrorKind::Internal,
+                                    format!("worker token output failed: {error:#}"),
+                                )
+                            })?;
+                    }
+                    Ok(())
+                };
+                let result = service.generate_with_cancellation(
+                    request,
+                    Some(cancellation.clone()),
+                    &mut sink,
+                )?;
+                Ok(facet_json::to_string(&result)?)
             }
-            let result = state
-                .decision
-                .as_mut()
-                .expect("decision engine")
-                .engine
-                .evaluate_json(request_json.as_bytes(), cancellation.clone())?;
-            Ok(facet_json::to_string(&result)?)
-        }
-        WorkerAction::Cancel { .. } | WorkerAction::Shutdown => {
-            Err(eyre!("control frame cannot execute as an inference job"))
+            WorkerAction::Decide {
+                config,
+                request_json,
+            } => {
+                crate::bail_if_cancelled(&cancellation)?;
+                let service_config = config.clone().into_remote()?;
+                let qwen = service_config.provider == crate::cli::decide::DecisionProvider::Qwen
+                    || service_config.model.as_deref().is_some_and(|model| {
+                        model
+                            .trim()
+                            .eq_ignore_ascii_case(teamy_llm_service::ORCA_MODEL_NAME)
+                    })
+                    || (service_config.model.is_none()
+                        && teamy_llm_service::decision::is_qwen_request(
+                            &service_config,
+                            request_json.as_bytes(),
+                        )?);
+                if qwen {
+                    // Qwen label scoring uses the same resident language service
+                    // as prompting. Keep its weights while evaluating this job.
+                    state.decision = None;
+                    if state.prompt.is_none() {
+                        state.prompt = Some(TeamyLlmService::from_default_dirs()?);
+                    }
+                    let service = state.prompt.as_ref().expect("Qwen language service");
+                    let runtime = tokio::runtime::Handle::try_current()
+                        .wrap_err("Qwen decision requires the worker Tokio runtime")?;
+                    let result = runtime.block_on(service.decide_json(
+                        service_config,
+                        request_json,
+                        cancellation.clone(),
+                    ))?;
+                    return Ok(facet_json::to_string(&result)?);
+                }
+                // Drop Qwen runtime references before constructing a Julia engine.
+                // The parent restarts when changing local backends to release CUDA pools.
+                state.prompt = None;
+                if state.decision.as_ref().is_none_or(|resident| {
+                    resident.config != config || resident.cancellation.is_cancelled()
+                }) {
+                    state.decision = None;
+                    let engine = DecisionEngine::new(config.clone().into_cli()?)?;
+                    state.decision = Some(ResidentDecision {
+                        config,
+                        engine,
+                        cancellation: cancellation.clone(),
+                    });
+                }
+                let result = state
+                    .decision
+                    .as_mut()
+                    .expect("decision engine")
+                    .engine
+                    .evaluate_json(request_json.as_bytes(), cancellation.clone())?;
+                Ok(facet_json::to_string(&result)?)
+            }
+            WorkerAction::Cancel { .. } | WorkerAction::Shutdown => {
+                Err(eyre!("control frame cannot execute as an inference job"))
+            }
         }
     })();
     let cancelled = cancellation.is_cancelled()
@@ -350,6 +457,69 @@ fn run_job<W: Write>(
         result,
         cancelled,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+async fn run_remote_job<W: Write>(
+    address: &str,
+    id: u64,
+    action: WorkerAction,
+    cancellation: CancellationToken,
+    replies: ReplyWriter<W>,
+) -> Result<String> {
+    crate::bail_if_cancelled(&cancellation)?;
+    // Relay the bounded source record as protocol data. Formatting in this
+    // child would lose its metadata and duplicate it on captured stderr.
+    let mut on_log = |event: &teamy_llm_core::RemoteLogEvent| {
+        replies.send(
+            id,
+            WorkerEvent::DaemonLog {
+                event: event.clone(),
+            },
+        )
+    };
+    match action {
+        WorkerAction::Prompt { request } => {
+            let mut observe = |event: GenerateEvent| -> std::result::Result<(), ServiceError> {
+                if let GenerateEvent::Token { text, .. } = event {
+                    replies
+                        .send(id, WorkerEvent::Token { text })
+                        .map_err(|error| {
+                            ServiceError::new(
+                                ServiceErrorKind::Internal,
+                                format!("worker token output failed: {error:#}"),
+                            )
+                        })?;
+                }
+                Ok(())
+            };
+            let result = crate::cli::daemon_client::generate_remote(
+                address,
+                request,
+                cancellation,
+                &mut observe,
+                &mut on_log,
+            )
+            .await?;
+            Ok(facet_json::to_string(&result)?)
+        }
+        WorkerAction::Decide {
+            config,
+            request_json,
+        } => {
+            let result = crate::cli::daemon_client::decide_remote(
+                address,
+                config.into_remote()?,
+                request_json,
+                cancellation,
+                &mut on_log,
+            )
+            .await?;
+            Ok(facet_json::to_string(&result)?)
+        }
+        WorkerAction::Cancel { .. } | WorkerAction::Shutdown => {
+            Err(eyre!("control frame cannot execute as an inference job"))
+        }
     }
 }
 
@@ -391,13 +561,16 @@ mod tests {
     fn invalid_prompt() -> WorkerAction {
         WorkerAction::Prompt {
             request: GenerateRequest {
+                conversation: None,
                 selector: ModelSelector::managed("nonexistent-fixture-model"),
                 system_prompt: None,
                 user_prompt: "fixture".into(),
+                user_content: None,
                 thinking_mode: ThinkingMode::Direct,
-                max_new_tokens: 0,
+                max_new_tokens: Some(0),
                 timeout_ms: None,
                 context_tokens: None,
+                strict: false,
             },
         }
     }
@@ -431,6 +604,41 @@ mod tests {
             writer,
         );
         assert!(finished.result.is_err());
+        assert!(!finished.cancelled);
+    }
+
+    #[tokio::test]
+    async fn invalid_qwen_decision_uses_language_service_without_constructing_julia() {
+        let parsed = crate::cli::parse([
+            "decide",
+            "--provider",
+            "qwen",
+            "--model",
+            teamy_llm_service::ORCA_MODEL_NAME,
+        ])
+        .into_result()
+        .unwrap();
+        let crate::cli::Command::Decide(options) = parsed.value.command else {
+            panic!("decide");
+        };
+        let action = WorkerAction::Decide {
+            config: DecisionConfig::try_from(&options).unwrap(),
+            request_json: "{\"version\":2}".into(),
+        };
+        let finished = tokio::task::spawn_blocking(move || {
+            run_job(
+                RuntimeState::new(service()),
+                1,
+                action,
+                CancellationToken::new(),
+                ReplyWriter(Arc::new(Mutex::new(Output::default()))),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(finished.result.is_err());
+        assert!(finished.state.prompt.is_some());
+        assert!(finished.state.decision.is_none());
         assert!(!finished.cancelled);
     }
 

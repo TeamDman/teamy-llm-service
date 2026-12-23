@@ -257,7 +257,11 @@ impl StepCostModel {
     }
 
     /// Build from sparse measured points, linearly interpolating the gaps.
-    pub fn from_points(points: &[(usize, f32)], draft_base_ms: f32, draft_per_lane_ms: f32) -> Self {
+    pub fn from_points(
+        points: &[(usize, f32)],
+        draft_base_ms: f32,
+        draft_per_lane_ms: f32,
+    ) -> Self {
         let max = points.iter().map(|(c, _)| *c).max().unwrap_or(1);
         let mut step_ms = vec![0.0f32; max + 1];
         for window in points.windows(2) {
@@ -918,10 +922,7 @@ impl StepPlan {
         // All-zero bounds mean "one sequence from row 0", and the mask builder
         // has a dedicated path for that. Keeping the vector empty there is what
         // makes the solo lane byte-identical rather than merely equivalent.
-        let attention_key_lower_bounds = if self
-            .slots
-            .iter()
-            .all(|step| step.key_lower_bound == 0)
+        let attention_key_lower_bounds = if self.slots.iter().all(|step| step.key_lower_bound == 0)
         {
             Vec::new()
         } else {
@@ -1260,7 +1261,11 @@ impl SlotTable {
         // occupant's tokens too, so clamping would condition the drafter on
         // someone else's conversation. Zero costs one catch-up, which is the
         // same work a fresh lane already does.
-        slot.mtp_filled = if mtp_filled > slot.fill { 0 } else { mtp_filled };
+        slot.mtp_filled = if mtp_filled > slot.fill {
+            0
+        } else {
+            mtp_filled
+        };
         Ok(())
     }
 
@@ -1416,8 +1421,16 @@ mod tests {
         }
         // The measured anchor, so a re-fit that drifts far from the box shows up
         // here rather than in a throughput report a week later.
-        assert!((costs.verify_ms(4) - 40.4).abs() < 2.0, "{}", costs.verify_ms(4));
-        assert!((costs.verify_ms(8) - 63.3).abs() < 2.0, "{}", costs.verify_ms(8));
+        assert!(
+            (costs.verify_ms(4) - 40.4).abs() < 2.0,
+            "{}",
+            costs.verify_ms(4)
+        );
+        assert!(
+            (costs.verify_ms(8) - 63.3).abs() < 2.0,
+            "{}",
+            costs.verify_ms(8)
+        );
     }
 
     #[test]
@@ -1503,10 +1516,7 @@ mod tests {
                 .expect("allocation");
         assert_eq!(allocation.depths, vec![a, a], "every lane, one depth");
         assert!(
-            allocation
-                .per_client_tok_s
-                .windows(2)
-                .all(|w| w[0] == w[1]),
+            allocation.per_client_tok_s.windows(2).all(|w| w[0] == w[1]),
             "one acceptance and one depth means one rate: {:?}",
             allocation.per_client_tok_s
         );
@@ -1561,8 +1571,16 @@ mod tests {
         // curve must not touch it. The anchors are the ones
         // `a_verify_batch_is_priced_as_a_verify_batch` pins.
         let fit = StepCostModel::for_device("NVIDIA GeForce RTX 5090");
-        assert!((fit.verify_ms(4) - 40.4).abs() < 2.0, "{}", fit.verify_ms(4));
-        assert!((fit.verify_ms(8) - 63.3).abs() < 2.0, "{}", fit.verify_ms(8));
+        assert!(
+            (fit.verify_ms(4) - 40.4).abs() < 2.0,
+            "{}",
+            fit.verify_ms(4)
+        );
+        assert!(
+            (fit.verify_ms(8) - 63.3).abs() < 2.0,
+            "{}",
+            fit.verify_ms(8)
+        );
         assert_eq!(fit.step_ms(1), Some(14.113));
         assert_eq!(fit.step_ms(8), Some(39.986));
         // Its verdict on the batched path is unchanged too: no round pays.
@@ -1599,7 +1617,10 @@ mod tests {
         // And it is cheaper than the 5090 fit at every width the cap allows.
         let fit = StepCostModel::measured_5090();
         for columns in 2..=8usize {
-            assert!(card.verify_ms(columns) < fit.verify_ms(columns), "{columns}");
+            assert!(
+                card.verify_ms(columns) < fit.verify_ms(columns),
+                "{columns}"
+            );
         }
         // The plain curve is measured too: the marginal column on this card is
         // ~2.1-2.5 ms, not the 5090's ~3.7.
@@ -1686,12 +1707,19 @@ mod tests {
         let plain = uniform_allocation(2, SOLO_DRAFT_MAX, BATCHED_CHAT_ACCEPTANCE, &config, &card)
             .expect("plain");
         assert_eq!(plain.columns, 2);
-        assert!((plain.aggregate_tok_s - 116.6).abs() < 1.0, "{}", plain.aggregate_tok_s);
-        let deeper = uniform_allocation(2, SOLO_DRAFT_MAX, 0.72, &config, &card)
-            .expect("deeper");
+        assert!(
+            (plain.aggregate_tok_s - 116.6).abs() < 1.0,
+            "{}",
+            plain.aggregate_tok_s
+        );
+        let deeper = uniform_allocation(2, SOLO_DRAFT_MAX, 0.72, &config, &card).expect("deeper");
         assert_eq!(deeper.columns, 4);
         assert!((deeper.round_ms - 27.0).abs() < 0.5, "{}", deeper.round_ms);
-        assert!((deeper.aggregate_tok_s - 127.4).abs() < 1.0, "{}", deeper.aggregate_tok_s);
+        assert!(
+            (deeper.aggregate_tok_s - 127.4).abs() < 1.0,
+            "{}",
+            deeper.aggregate_tok_s
+        );
     }
 
     #[test]
@@ -1767,8 +1795,7 @@ mod tests {
             vec![0.9; 8],
         ] {
             let config = open_config();
-            let allocation =
-                allocate_depths(&lanes(&shape), &config, &costs).expect("allocation");
+            let allocation = allocate_depths(&lanes(&shape), &config, &costs).expect("allocation");
             let spent: usize = allocation.depths.iter().map(|k| k + 1).sum();
             assert_eq!(spent, allocation.columns);
             assert!(
@@ -1916,7 +1943,10 @@ mod tests {
         );
         // And it survives a raised cap unchanged — the solo path is the one
         // thing a cap change must never move.
-        assert_eq!(draft_depth_for_budget(1, SOLO_DRAFT_MAX, 16), SOLO_DRAFT_MAX);
+        assert_eq!(
+            draft_depth_for_budget(1, SOLO_DRAFT_MAX, 16),
+            SOLO_DRAFT_MAX
+        );
     }
 
     #[test]
@@ -1988,7 +2018,11 @@ mod tests {
 
     #[test]
     fn batch_widths_pad_up_and_keep_solo_exact() {
-        assert_eq!(pad_batch_width(1), 1, "a solo client must get the solo graph");
+        assert_eq!(
+            pad_batch_width(1),
+            1,
+            "a solo client must get the solo graph"
+        );
         assert_eq!(pad_batch_width(2), 2);
         assert_eq!(pad_batch_width(3), 4);
         assert_eq!(pad_batch_width(4), 4);
@@ -2025,7 +2059,11 @@ mod tests {
         assert_eq!(table.admit(), Some(0));
         assert_eq!(table.admit(), Some(2));
         assert_eq!(table.admit(), Some(3));
-        assert_eq!(table.admit(), None, "a full table must refuse, not overflow");
+        assert_eq!(
+            table.admit(),
+            None,
+            "a full table must refuse, not overflow"
+        );
     }
 
     #[test]
@@ -2313,7 +2351,10 @@ mod tests {
         table.begin_decoding(1).expect("decode");
 
         let plan = table.plan_step().expect("plan");
-        assert_eq!(plan.slots[0].position, 43, "lane 0 writes row 43 of its slot");
+        assert_eq!(
+            plan.slots[0].position, 43,
+            "lane 0 writes row 43 of its slot"
+        );
         assert_eq!(plan.slots[0].rope_pos, 11, "but ropes at 3 + 8");
         assert_eq!(plan.slots[1].position, 6);
         assert_eq!(plan.slots[1].rope_pos, 6, "the text lane is unchanged");
@@ -2322,7 +2363,9 @@ mod tests {
         // Cache writes and the mask still follow `positions`; only rope moves.
         assert_eq!(layout.positions, vec![43, 6]);
         assert_eq!(layout.attention_write_indices, vec![43, 106]);
-        let planes = layout.rope_positions.expect("an image lane needs an override");
+        let planes = layout
+            .rope_positions
+            .expect("an image lane needs an override");
         assert_eq!(planes.len(), 2 * MROPE_COMPONENTS);
         // Section-major: [t0 t1][h0 h1][w0 w1][unused].
         assert_eq!(planes, vec![11, 6, 11, 6, 11, 6, 0, 0]);
@@ -2349,8 +2392,8 @@ mod tests {
                 write_row: 40,
                 key_lower_bound: 0,
                 position: 40,
-            rope_pos: 40,
-            state_row: 0,
+                rope_pos: 40,
+                state_row: 0,
             }],
             width: 1,
             draft_depth: 0,

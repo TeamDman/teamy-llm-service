@@ -108,9 +108,23 @@ pub struct JuliaOnnxProvider {
     audit: OnnxAudit,
 }
 
+fn bail_if_cancelled(
+    token: &CancellationToken,
+) -> std::result::Result<(), teamy_cancellation::CancellationError> {
+    if token.is_cancelled() {
+        Err(teamy_cancellation::CancellationError::new(
+            token
+                .cancellation_reason()
+                .unwrap_or_else(|| String::from("Operation cancelled")),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl JuliaOnnxProvider {
     pub fn load(options: JuliaOnnxOptions, cancellation: CancellationToken) -> Result<Self> {
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         ensure!(
             options.intra_threads > 0,
             "ONNX thread count must be positive"
@@ -136,7 +150,7 @@ impl JuliaOnnxProvider {
         let max_tokens = options.encoding.max_tokens;
         let head_tokens = options.encoding.head_tokens;
         let encoder = JuliaEncoder::load(&options.model_dir, options.encoding)?;
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
 
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -167,12 +181,12 @@ impl JuliaOnnxProvider {
                 ("CUDAExecutionProvider", options.allow_cpu_fallback)
             }
         };
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         // ORT session preparation is synchronous. A cancellation observed afterwards discards it.
         let session = builder
             .commit_from_file(&graph)
             .wrap_err("Preparing the pinned Julia ONNX graph failed")?;
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         verify_graph_contract(&session)?;
         let audit = OnnxAudit {
             binding_version: ORT_BINDING_VERSION.into(),
@@ -188,7 +202,7 @@ impl JuliaOnnxProvider {
             max_tokens,
             head_tokens,
         };
-        tracing::info!(provider = %audit.registered_provider, cpu_fallback = audit.cpu_fallback_permitted,
+        tracing::debug!(provider = %audit.registered_provider, cpu_fallback = audit.cpu_fallback_permitted,
             "Julia ONNX session prepared");
         Ok(Self {
             session,
@@ -210,7 +224,17 @@ impl JuliaOnnxProvider {
 
     /// Scores exact shared-encoder arrays, including explicit state/question/type reference cases.
     pub fn infer_encoded(&mut self, encoded: &EncodedJuliaRequest) -> Result<Vec<f64>> {
-        self.cancellation.bail_if_cancelled()?;
+        self.infer_encoded_with_cancellation(encoded, &self.cancellation.clone())
+    }
+
+    /// Use the current request's token when a session survives multiple calls.
+    /// ORT's synchronous run is not preemptible; cancellation is checked around it.
+    pub fn infer_encoded_with_cancellation(
+        &mut self,
+        encoded: &EncodedJuliaRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<f64>> {
+        bail_if_cancelled(cancellation)?;
         validate_encoded(encoded)?;
         ensure!(
             encoded.token_count() <= self.audit.max_tokens,
@@ -223,7 +247,7 @@ impl JuliaOnnxProvider {
         let markers = Tensor::from_array(([1_usize, options], encoded.marker_positions.clone()))?;
         let mask = Tensor::from_array(([1_usize, options], encoded.marker_mask.clone()))?;
         let qtype = Tensor::from_array(([1_usize], vec![encoded.qtype]))?;
-        self.cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         let outputs = self.session.run(ort::inputs![
             "input_ids" => input_ids,
             "attention_mask" => attention,
@@ -241,7 +265,7 @@ impl JuliaOnnxProvider {
             logits.iter().all(|value| value.is_finite()),
             "Julia emitted non-finite logits"
         );
-        self.cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         Ok(logits)
     }
 
@@ -265,9 +289,7 @@ impl FiniteChoiceProvider for JuliaOnnxProvider {
         &mut self,
         request: &ValidatedFiniteChoiceRequest<'_>,
     ) -> Result<FiniteChoiceResult, FiniteChoiceError> {
-        self.cancellation
-            .bail_if_cancelled()
-            .map_err(provider_error)?;
+        bail_if_cancelled(&self.cancellation).map_err(provider_error)?;
         let encoded = self.encoder.encode(request)?;
         let logits = self.infer_encoded(&encoded).map_err(provider_error)?;
         FiniteChoiceResult::from_logits(request, logits)
@@ -310,7 +332,7 @@ fn initialize_runtime(
             version: loaded.version.clone(),
         });
     }
-    cancellation.bail_if_cancelled()?;
+    bail_if_cancelled(cancellation)?;
     // SAFETY: Explicit inspected runtime path. Keep the library alive while calling its documented
     // C entry point and copying the returned static version string. No model source is executed.
     let library = unsafe { libloading::Library::new(&path) }
@@ -340,7 +362,7 @@ fn initialize_runtime(
         sha256: sha256.clone(),
         version: version.clone(),
     });
-    cancellation.bail_if_cancelled()?;
+    bail_if_cancelled(cancellation)?;
     Ok(LoadedRuntime {
         path,
         sha256,
@@ -354,7 +376,7 @@ fn hash_file(path: &Path, cancellation: &CancellationToken) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         let read = input.read(&mut buffer)?;
         if read == 0 {
             break;

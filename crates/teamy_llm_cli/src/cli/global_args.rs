@@ -1,3 +1,4 @@
+use super::log_format::LogFormat;
 use super::output::OutputFormat;
 use facet::Facet;
 use figue as args;
@@ -13,23 +14,32 @@ pub struct GlobalArgs {
     /// Tracing filter directive, also accepted as --log-level.
     #[facet(args::named, args::alias = "log-level")]
     pub log_filter: Option<String>,
+    /// Stderr encoding, independent of stdout results: text (default) or ndjson.
+    #[facet(args::named)]
+    pub log_format: Option<LogFormat>,
+    /// Independently filter the optional file; default DEBUG.
+    #[facet(args::named)]
+    pub log_file_filter: Option<String>,
+    /// File encoding: ndjson (default) or text.
+    #[facet(args::named)]
+    pub log_file_format: Option<LogFormat>,
+    /// Serve: capture ceiling. Client: request selection, then explicit --log-filter, then DEBUG.
+    /// Independent of --debug and inherited RUST_LOG. Source filters intersect in the daemon.
+    #[facet(args::named)]
+    pub daemon_log_filter: Option<String>,
     /// Append structured diagnostics to this NDJSON file.
     #[facet(args::named)]
     pub log_file: Option<PathBuf>,
     /// Cooperatively cancel after a span/message or elapsed duration.
     #[facet(flatten, default)]
     pub stop_after: StopAfterArgs,
-    /// Select text, JSON or CSV results. Non-streaming reports default to JSON when redirected.
+    /// Select text, JSON, CSV or TSV results. Decide defaults to text; other non-streaming reports default to JSON when redirected.
     #[facet(args::named)]
     pub output_format: Option<OutputFormat>,
 }
 
 impl GlobalArgs {
     pub fn validate(&self) -> eyre::Result<()> {
-        eyre::ensure!(
-            !(self.debug && self.log_filter.is_some()),
-            "cannot specify a log filter with --debug"
-        );
         Ok(())
     }
 }
@@ -39,19 +49,12 @@ mod tests {
     use crate::cli;
 
     #[test]
-    fn explicit_filter_conflicts_with_debug_before_logging_is_installed() {
+    fn explicit_filter_overrides_debug_before_logging_is_installed() {
         for alias in ["--log-filter", "--log-level"] {
             let cli = cli::parse(["--debug", alias, "trace", "model", "default", "show"])
                 .into_result()
                 .unwrap();
-            assert!(
-                cli.value
-                    .global_args
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("cannot specify a log filter with --debug")
-            );
+            assert!(cli.value.global_args.validate().is_ok());
         }
         assert!(
             cli::parse(["--debug", "model", "default", "show"])

@@ -18,8 +18,8 @@
 //! compile, with the reason in the error.
 
 use crate::metal_compiled::MetalContextBuffers;
-use makepad_ai_metal::{MetalDeviceFeatures, MetalRuntime};
 use crate::Context;
+use makepad_ai_metal::{MetalDeviceFeatures, MetalRuntime};
 
 use crate::cuda_exec::{
     CompiledHybridDecodeCuda, CudaContextArena, CudaDeviceFeatures, CudaExecRuntime,
@@ -245,6 +245,31 @@ impl ExecRuntime {
         }
     }
 
+    /// CUDA cache reconfiguration, retaining the same immutable weight allocation.
+    /// Callers drop all borrowed graphs and replay histories after this operation.
+    pub fn replace_mutable_buffers(
+        &self,
+        buffers: &mut ExecContextBuffers,
+        ctx: &Context,
+    ) -> Result<()> {
+        match (self, buffers) {
+            (Self::Cuda(runtime), ExecContextBuffers::Cuda(arena)) => {
+                runtime.replace_mutable_arena(arena, ctx)
+            }
+            _ => Err(LlamaError::unsupported(
+                "mutable cache resizing currently requires CUDA",
+            )),
+        }
+    }
+
+    pub fn buffer_bytes(&self, buffers: &ExecContextBuffers) -> (usize, usize) {
+        match (self, buffers) {
+            (Self::Cuda(runtime), ExecContextBuffers::Cuda(arena)) => runtime.arena_bytes(arena),
+            (_, ExecContextBuffers::Metal(buffers)) => (buffers.ro_split, 0),
+            _ => (0, 0),
+        }
+    }
+
     /// Clear mutable state ranges in both the host context image and the
     /// backend buffer that compiled graphs reference. This is deliberately
     /// in-place: rebuilding a CUDA session while its old arena is resident
@@ -330,6 +355,14 @@ impl ExecRuntime {
 }
 
 impl CompiledHybridDecode {
+    /// CUDA-only pruning of unused intermediate outputs. Metal keeps its full graph.
+    pub fn omit_intermediate_outputs(&mut self) -> Result<()> {
+        match self {
+            Self::Cuda(compiled) => compiled.omit_intermediate_outputs(),
+            Self::Metal(_) => Ok(()),
+        }
+    }
+
     pub fn decode(&self) -> &HybridDecodeGraph {
         match self {
             Self::Metal(compiled) => compiled.decode(),

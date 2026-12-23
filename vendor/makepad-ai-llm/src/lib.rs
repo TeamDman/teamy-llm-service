@@ -1,17 +1,17 @@
-mod error;
 pub mod context;
 pub mod core;
-pub mod graph;
-pub mod mmap;
-pub mod metal_compiled;
-pub mod metal_selector;
-pub mod op;
-pub mod tensor;
 pub mod cuda_exec;
+pub mod draft_vocab;
+mod error;
 pub mod exec;
 pub mod gguf;
-pub mod draft_vocab;
+pub mod graph;
+pub mod lanes;
+pub mod metal_compiled;
+pub mod metal_selector;
+pub mod mmap;
 pub mod model;
+pub mod op;
 pub mod plan;
 pub mod qwen35;
 pub mod qwen35_runtime;
@@ -19,17 +19,26 @@ pub mod qwen35moe;
 pub mod qwen35moe_runtime;
 pub mod runtime;
 mod session;
-pub mod lanes;
 pub mod slots;
+pub mod tensor;
 pub mod vision;
 pub mod vocab;
 pub mod weights;
 
+pub use context::Context;
+pub use core::{
+    ggml_pad, InitParams, LogLevel, ObjectType, PoolOp, ScaleMode, SortOrder, Status, TensorFlag,
+    TriType, GGML_DEFAULT_GRAPH_SIZE, GGML_DEFAULT_N_THREADS, GGML_FILE_MAGIC, GGML_FILE_VERSION,
+    GGML_MAX_DIMS, GGML_MAX_NAME, GGML_MAX_N_THREADS, GGML_MAX_OP_PARAMS, GGML_MAX_PARAMS,
+    GGML_MAX_SRC, GGML_MEM_ALIGN, GGML_MROPE_SECTIONS, GGML_QNT_VERSION, GGML_QNT_VERSION_FACTOR,
+    GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_NORMAL,
+    GGML_ROPE_TYPE_VISION, GGML_SCALE_FLAG_ALIGN_CORNERS, GGML_SCALE_FLAG_ANTIALIAS,
+};
 pub use cuda_exec::{
     CompiledHybridDecodeCuda, CudaContextArena, CudaDeviceFeatures, CudaExecRuntime,
-    CudaGraphOptions,
-    CudaRawGraphSession,
+    CudaGraphOptions, CudaRawGraphSession,
 };
+pub use draft_vocab::DraftVocab;
 pub use error::{LlamaError, Result};
 pub use exec::{
     CompiledHybridDecode, ExecBackendKind, ExecContextBuffers, ExecFeatures, ExecRuntime,
@@ -37,7 +46,17 @@ pub use exec::{
 pub use gguf::{
     GgufArray, GgufFile, GgufKeyValue, GgufString, GgufTensorInfo, GgufType, GgufValue,
 };
+pub use graph::{Graph, GraphEvalOrder, NodeId};
+pub use lanes::{
+    LaneCounts, LaneEvent, LaneExecutor, LaneOutcome, LaneRequest, LaneScheduler,
+    LaneSpeculationOptions, LaneStep, CHUNK_TOKENS,
+};
+pub use mmap::MappedRegion;
 pub use model::{LlamaArchitecture, LlamaModel, ModelGeneral, Qwen35Config, Qwen35MoeConfig};
+pub use op::{
+    ggml_glu_op_name, ggml_op_name, ggml_op_symbol, ggml_unary_op_name, Ftype, GluOp, Op, Prec,
+    UnaryOp,
+};
 pub use plan::{
     ModelExecutionPlan, ModelLayerInventory, ModelLayerRole, ModelTailProbePlan,
     ModelTensorInventory,
@@ -70,26 +89,15 @@ pub use qwen35moe_runtime::{
     qwen35moe_moe_ffn_spec, qwen35moe_recurrent_block_layout, qwen35moe_recurrent_block_spec,
     qwen35moe_token_logits_probe_spec, Qwen35MoeDims,
 };
-pub use lanes::{
-    LaneCounts, LaneEvent, LaneExecutor, LaneOutcome, LaneRequest, LaneScheduler,
-    LaneSpeculationOptions, LaneStep, CHUNK_TOKENS,
-};
-pub use slots::{
-    allocate_depths, draft_depth_for, draft_depth_for_budget, pad_batch_width, should_admit,
-    Allocation, LaneDemand, SchedulerConfig, SchedulerObjective, Slot, SlotPhase, SlotStep,
-    SlotTable, StepCostModel, StepPlan, BATCH_WIDTHS, COLUMN_BUDGET, SOLO_DRAFT_MAX,
-};
 pub use runtime::{
     allocate_hybrid_shared_cache_tensors, build_attention_block_graph,
     build_attention_decode_graph, build_attention_decode_graph_with_key_count,
     build_delta_net_recurrent_decode_graph, build_hybrid_decode_graph,
     build_hybrid_decode_graph_with_attention_key_count, build_hybrid_decode_graph_with_outputs,
-    build_hybrid_decode_graph_with_sequences,
-    build_logits_probe_graph, build_moe_ffn_graph, checkpointed_state_rows,
-    compile_attention_block_metal,
-    compile_attention_decode_metal, compile_attention_decode_metal_with_key_count,
-    compile_delta_net_recurrent_decode_metal, compile_hybrid_decode_metal,
-    compile_hybrid_decode_metal_with_outputs,
+    build_hybrid_decode_graph_with_sequences, build_logits_probe_graph, build_moe_ffn_graph,
+    checkpointed_state_rows, compile_attention_block_metal, compile_attention_decode_metal,
+    compile_attention_decode_metal_with_key_count, compile_delta_net_recurrent_decode_metal,
+    compile_hybrid_decode_metal, compile_hybrid_decode_metal_with_outputs,
     compile_hybrid_decode_metal_with_shared_runtime_and_state,
     compile_hybrid_decode_metal_with_shared_runtime_and_state_and_outputs,
     compile_hybrid_decode_metal_with_shared_runtime_and_state_and_outputs_and_attention_key_count,
@@ -136,34 +144,23 @@ pub use runtime::{
     LogitsProbeSpec, MoeFfnGraph, MoeFfnRun, MoeFfnSpec, MoeSharedExpertSpec, ProbeInputKind,
     RmsNormSpec,
 };
-pub use draft_vocab::DraftVocab;
 pub use session::{
     LlamaGeneration, LlamaSamplerState, LlamaSamplingParams, LlamaSession, LlamaSessionConfig,
     LlamaStopReason, SpecLane, SpecRoundOutcome, SpeculativeStats,
 };
-pub use vision::{
-    calc_size_preserved_ratio, preprocess_rgb8, vision_rope_positions, PreparedImage,
-    VisionConfig, VisionExecutionConfig, VisionTower,
-};
-pub use vocab::{LlamaTextDecoder, LlamaTokenizerKind, LlamaVocab};
-pub use weights::{GgufWeightLayout, LoadedGgufWeights};
-pub use context::Context;
-pub use core::{
-    ggml_pad, InitParams, LogLevel, ObjectType, PoolOp, ScaleMode, SortOrder, Status, TensorFlag,
-    TriType, GGML_DEFAULT_GRAPH_SIZE, GGML_DEFAULT_N_THREADS, GGML_FILE_MAGIC, GGML_FILE_VERSION,
-    GGML_MAX_DIMS, GGML_MAX_NAME, GGML_MAX_N_THREADS, GGML_MAX_OP_PARAMS, GGML_MAX_PARAMS,
-    GGML_MAX_SRC, GGML_MEM_ALIGN, GGML_MROPE_SECTIONS, GGML_QNT_VERSION, GGML_QNT_VERSION_FACTOR,
-    GGML_ROPE_TYPE_IMROPE, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_NORMAL,
-    GGML_ROPE_TYPE_VISION, GGML_SCALE_FLAG_ALIGN_CORNERS, GGML_SCALE_FLAG_ANTIALIAS,
-};
-pub use graph::{Graph, GraphEvalOrder, NodeId};
-pub use mmap::MappedRegion;
-pub use op::{
-    ggml_glu_op_name, ggml_op_name, ggml_op_symbol, ggml_unary_op_name, Ftype, GluOp, Op, Prec,
-    UnaryOp,
+pub use slots::{
+    allocate_depths, draft_depth_for, draft_depth_for_budget, pad_batch_width, should_admit,
+    Allocation, LaneDemand, SchedulerConfig, SchedulerObjective, Slot, SlotPhase, SlotStep,
+    SlotTable, StepCostModel, StepPlan, BATCH_WIDTHS, COLUMN_BUDGET, SOLO_DRAFT_MAX,
 };
 pub use tensor::{
     ggml_blck_size_for_type, ggml_ftype_to_tensor_type, ggml_row_size_for_type,
     ggml_type_size_for_type, BufferUsage, Tensor, TensorDesc, TensorFlags, TensorId, TensorLayout,
     TensorType,
 };
+pub use vision::{
+    calc_size_preserved_ratio, preprocess_rgb8, vision_rope_positions, PreparedImage, VisionConfig,
+    VisionExecutionConfig, VisionTower,
+};
+pub use vocab::{LlamaTextDecoder, LlamaTokenizerKind, LlamaVocab};
+pub use weights::{GgufWeightLayout, LoadedGgufWeights};

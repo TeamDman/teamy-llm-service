@@ -129,7 +129,7 @@ fn verify_chunks_with_workers(
     requested_workers: usize,
 ) -> Result<ChunkVerificationReceipt> {
     let started = Instant::now();
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let count = validate_descriptor(commitment)?;
     ensure!(
         u64::try_from(bytes.len())? == commitment.total_bytes,
@@ -165,7 +165,7 @@ fn verify_chunks_with_workers(
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        cancellation.bail_if_cancelled()?;
+                        crate::bail_if_cancelled(cancellation)?;
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         if index >= count {
                             return Ok(());
@@ -175,7 +175,7 @@ fn verify_chunks_with_workers(
                         let end = start.saturating_add(commitment.chunk_bytes).min(bytes.len());
                         let mut hash = Sha256::new();
                         for piece in bytes[start..end].chunks(HASH_UPDATE_BYTES) {
-                            cancellation.bail_if_cancelled()?;
+                            crate::bail_if_cancelled(cancellation)?;
                             if stop.load(Ordering::Acquire) {
                                 return Ok(());
                             }
@@ -222,7 +222,7 @@ fn verify_chunks_with_workers(
         }
         Ok(())
     })?;
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     ensure!(
         verified.load(Ordering::Relaxed) == count,
         "GGUF chunk verification stopped before checking every chunk"
@@ -251,7 +251,7 @@ pub fn generate_chunk_table<R: Read>(
     cancellation: &CancellationToken,
 ) -> Result<GeneratedChunkTable> {
     let started = Instant::now();
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let expected_whole = decode_sha256(expected_whole_sha256)?;
     let count = chunk_count(expected_bytes, chunk_bytes)?;
     let capacity = count
@@ -264,7 +264,7 @@ pub fn generate_chunk_table<R: Read>(
     let mut total_bytes = 0u64;
     let mut buffer = vec![0; HASH_UPDATE_BYTES.min(chunk_bytes)];
     loop {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let read = reader
             .read(&mut buffer)
             .wrap_err("Reading guarded GGUF for chunk table failed")?;
@@ -281,7 +281,7 @@ pub fn generate_chunk_table<R: Read>(
         whole.update(&buffer[..read]);
         let mut offset = 0usize;
         while offset < read {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             let take = (chunk_bytes - chunk_used).min(read - offset);
             chunk.update(&buffer[offset..offset + take]);
             offset += take;
@@ -292,7 +292,7 @@ pub fn generate_chunk_table<R: Read>(
             }
         }
     }
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     ensure!(
         total_bytes == expected_bytes,
         "GGUF authoring size mismatch: expected {expected_bytes}, received {total_bytes}"
@@ -395,7 +395,7 @@ fn decode_sha256(value: &str) -> Result<[u8; DIGEST_BYTES]> {
         "SHA-256 commitment must contain exactly 64 hex digits"
     );
     let mut result = [0; DIGEST_BYTES];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let digit = |byte| -> Result<u8> {
             match byte {
                 b'0'..=b'9' => Ok(byte - b'0'),

@@ -59,12 +59,26 @@ pub struct NativeJuliaProvider {
     metadata: NativeJuliaMetadata,
 }
 
+pub(crate) fn bail_if_cancelled(
+    token: &CancellationToken,
+) -> std::result::Result<(), teamy_cancellation::CancellationError> {
+    if token.is_cancelled() {
+        Err(teamy_cancellation::CancellationError::new(
+            token
+                .cancellation_reason()
+                .unwrap_or_else(|| String::from("Operation cancelled")),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl NativeJuliaProvider {
     /// Verify CUDA and prepare its executable/toolkit-scoped compilation cache.
     /// No model tensor is allocated or inference launched. Callers may overlap
     /// this bounded setup with parsing a validated request's tokenizer.
     fn prepare_cuda_runtime(cancellation: &CancellationToken) -> eyre::Result<()> {
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         let identity = cuda_runtime::verify_native_cuda_runtime()?;
         kernel_cache::initialize(&identity, cancellation)
     }
@@ -76,7 +90,7 @@ impl NativeJuliaProvider {
         cancellation: CancellationToken,
     ) -> eyre::Result<Self> {
         let started = Instant::now();
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         policy.validate()?;
         let (encoder, runtime, metadata) = std::thread::scope(|scope| -> eyre::Result<_> {
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -94,12 +108,12 @@ impl NativeJuliaProvider {
             let parsed = tokenizer
                 .join()
                 .map_err(|_| eyre::eyre!("Julia tokenizer worker panicked"));
-            cancellation.bail_if_cancelled()?;
+            bail_if_cancelled(&cancellation)?;
             let encoder = parsed??;
             let (runtime, metadata) = numerical?;
             Ok((encoder, runtime, metadata))
         })?;
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         let mut provider = Self {
             encoder,
             runtime,
@@ -121,7 +135,7 @@ impl NativeJuliaProvider {
         encoder: JuliaEncoder,
         cancellation: CancellationToken,
     ) -> eyre::Result<Self> {
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         encoder.policy().validate()?;
         let (runtime, metadata) = Self::load_runtime(model_dir, device, &cancellation)?;
         Ok(Self {
@@ -138,7 +152,7 @@ impl NativeJuliaProvider {
         cancellation: &CancellationToken,
     ) -> eyre::Result<(Runtime, NativeJuliaMetadata)> {
         let started = Instant::now();
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         let runtime = {
             let _span = tracing::debug_span!("julia_native_model_load").entered();
             match device {
@@ -159,7 +173,7 @@ impl NativeJuliaProvider {
                         let prepared = host
                             .join()
                             .map_err(|_| eyre::eyre!("Julia checkpoint worker panicked"));
-                        cancellation.bail_if_cancelled()?;
+                        bail_if_cancelled(cancellation)?;
                         setup?;
                         prepared?
                     })?;
@@ -178,7 +192,7 @@ impl NativeJuliaProvider {
                 )?)),
             }
         };
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         let metadata = NativeJuliaMetadata {
             backend: "burn-julia".into(),
             device,
@@ -218,8 +232,8 @@ impl NativeJuliaProvider {
             encoded.token_count() <= self.encoder.policy().max_tokens,
             "Encoded Julia request exceeds this provider's configured context limit"
         );
-        cancellation.bail_if_cancelled()?;
-        let _span = tracing::info_span!(
+        bail_if_cancelled(cancellation)?;
+        let _span = tracing::debug_span!(
             "julia_native_infer",
             tokens = encoded.token_count(),
             options = encoded.option_count()
@@ -231,7 +245,7 @@ impl NativeJuliaProvider {
             #[cfg(test)]
             Runtime::Fixture(infer) => infer(cancellation)?,
         };
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         eyre::ensure!(
             logits.iter().all(|value| value.is_finite()),
             "Julia produced nonfinite logits"
@@ -305,7 +319,7 @@ mod tests {
         let mut provider = fixture_provider(
             load,
             Box::new(|token| {
-                token.bail_if_cancelled()?;
+                bail_if_cancelled(token)?;
                 Ok(vec![1.0, 2.0])
             }),
         );
@@ -327,7 +341,7 @@ mod tests {
             CancellationToken::new(),
             Box::new(move |received| {
                 trigger.request_cancel("current job cancelled during inference");
-                received.bail_if_cancelled()?;
+                bail_if_cancelled(received)?;
                 Ok(vec![1.0, 2.0])
             }),
         );

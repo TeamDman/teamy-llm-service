@@ -15,7 +15,19 @@ struct InventoryModel {
     is_default: bool,
 }
 impl ModelListCli {
-    pub fn invoke(self, service: &TeamyLlmService, output: Option<OutputFormat>) -> Result<()> {
+    pub fn invoke(
+        self,
+        service: &TeamyLlmService,
+        output: Option<OutputFormat>,
+    ) -> Result<crate::cli::cli_output::CliOutput> {
+        let elapsed_duration_warn_threshold = Some(std::time::Duration::from_secs(5));
+        self.run(service, output)?;
+        Ok(crate::cli::cli_output::CliOutput::none(
+            elapsed_duration_warn_threshold,
+        ))
+    }
+
+    fn run(self, service: &TeamyLlmService, output: Option<OutputFormat>) -> Result<()> {
         let selected = service.default_model()?;
         let rows = service
             .list_models()?

@@ -2,6 +2,8 @@ use arbitrary::Arbitrary;
 use facet::Facet;
 
 pub mod finite_choice;
+pub mod generation_content;
+pub use generation_content::{GenerateContent, GenerateContentPart};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Facet, Arbitrary)]
 #[facet(rename_all = "kebab-case")]
@@ -121,19 +123,53 @@ pub enum ThinkingMode {
     Thinking,
 }
 
+/// A bounded transcript of completed user/assistant pairs; current user input is separate.
+#[derive(Clone, Debug, PartialEq, Eq, Facet, Arbitrary)]
+#[facet(rename_all = "kebab-case")]
+pub struct GenerateConversation {
+    pub messages: Vec<ChatMessage>,
+    pub context_tokens: u32,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Facet, Arbitrary)]
+#[facet(rename_all = "kebab-case")]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
+}
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Facet, Arbitrary)]
+#[facet(rename_all = "kebab-case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Facet, Arbitrary)]
 #[facet(rename_all = "kebab-case")]
 pub struct GenerateRequest {
+    /// Completed text turns and an explicit hard context bound.
+    #[facet(default)]
+    pub conversation: Option<GenerateConversation>,
     pub selector: ModelSelector,
     pub system_prompt: Option<String>,
     pub user_prompt: String,
+    /// Versioned ordered text/image input. Images carry bounded encoded bytes;
+    /// the service never resolves paths supplied over RPC.
+    #[facet(default)]
+    pub user_content: Option<GenerateContent>,
     #[facet(default)]
     pub thinking_mode: ThinkingMode,
-    pub max_new_tokens: usize,
+    /// Stop after this many generated tokens. None continues until EOS or cancellation.
+    #[facet(default)]
+    pub max_new_tokens: Option<usize>,
     pub timeout_ms: Option<u64>,
     /// Total formatted input and output capacity. None selects the provider default.
     #[facet(default)]
     pub context_tokens: Option<u32>,
+    /// Reject requests that exceed advertised model or available resource capacity.
+    /// Otherwise providers warn and attempt to honour the requested token budget.
+    #[facet(default)]
+    pub strict: bool,
 }
 
 #[repr(u8)]
@@ -172,6 +208,8 @@ pub enum ServiceErrorKind {
     Timeout,
     Cancelled,
     Internal,
+    /// Explicit GPU allocation failure or backend VRAM capacity rejection.
+    GpuResourceExhausted,
 }
 
 impl ServiceError {
@@ -191,3 +229,8 @@ impl std::fmt::Display for ServiceError {
 }
 
 impl std::error::Error for ServiceError {}
+
+pub mod remote_log;
+pub use remote_log::{
+    RemoteLogEvent, RemoteLogField, RemoteLogKind, RemoteLogLevel, RemoteLogSpan,
+};

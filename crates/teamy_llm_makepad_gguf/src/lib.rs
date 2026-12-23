@@ -14,16 +14,23 @@ use std::time::{Duration, Instant};
 use eyre::{Result, WrapErr, ensure, eyre};
 use facet::Facet;
 use makepad_ai_llm::{
-    LlamaArchitecture, LlamaModel, LlamaSamplerState, LlamaSamplingParams, LlamaSession,
-    LlamaSessionConfig, LlamaStopReason, MappedRegion,
+    LlamaArchitecture, LlamaModel, LlamaSession, LlamaSessionConfig, MappedRegion,
 };
 use sha2::{Digest, Sha256};
 use teamy_cancellation::CancellationToken;
 
 pub mod chunk_verification;
+mod gpu_resource_error;
+pub use gpu_resource_error::{GpuResourceExhausted, is_gpu_resource_exhausted};
+mod multimodal;
+mod scheduling;
+pub use multimodal::{GgufImageInput, GgufProjectorOptions, GgufPromptPart};
 
 #[cfg(test)]
 mod mapped_weights_tests;
+
+/// Default scheduling chunk; throughput and floating-point scores depend on this size.
+pub const DEFAULT_PREFILL_TOKENS: usize = 64;
 
 pub const MAKEPAD_REVISION: &str = "9e5e3d2b03214f8c2c37adffa0e308c815662060";
 pub const ORCA_MODEL_NAME: &str = "qwen3.8-27b-uncensored-q4-k-m";
@@ -37,13 +44,13 @@ const ORCA_CHUNK_TABLE_SHA256: &str =
     "4c5382f01047942fa3258670a54cd842754fa832bcd15d8e434a9fa99d4ddfd8";
 const ORCA_CHUNK_DIGESTS: &[u8] = include_bytes!("../assets/orca-q4-k-m.sha256-chunks.bin");
 pub const DEFAULT_CONTEXT_TOKENS: u32 = 8192;
-pub const MAX_CONTEXT_TOKENS: u32 = 32768;
+pub const MAX_CONTEXT_TOKENS: u32 = i32::MAX as u32 - 255;
 
 /// Bound GPU allocation without silently truncating a caller's request.
 pub fn validate_context_tokens(context: u32) -> Result<()> {
     ensure!(
-        (128..=MAX_CONTEXT_TOKENS).contains(&context),
-        "--context-tokens must be in 128..={MAX_CONTEXT_TOKENS}"
+        (1..=MAX_CONTEXT_TOKENS).contains(&context),
+        "--context-tokens must be positive and fit addressable model positions"
     );
     Ok(())
 }
@@ -54,7 +61,13 @@ pub struct GgufLoadOptions {
     pub max_context: u32,
     pub prefill_batch_size: usize,
     pub device_id: i32,
+    pub max_sequences: u32,
+    pub batch_wait: Duration,
+    pub strict: bool,
+    pub vram_reserve_bytes: u64,
     pub expected_sha256: Option<String>,
+    /// Verified, lazy vision artifact. Ordinary text generation never opens it.
+    pub projector: Option<GgufProjectorOptions>,
 }
 
 impl GgufLoadOptions {
@@ -63,9 +76,14 @@ impl GgufLoadOptions {
         Self {
             model_path,
             max_context: DEFAULT_CONTEXT_TOKENS,
-            prefill_batch_size: 32,
+            prefill_batch_size: DEFAULT_PREFILL_TOKENS,
             device_id: 0,
+            max_sequences: 1,
+            batch_wait: Duration::ZERO,
+            strict: false,
+            vram_reserve_bytes: 1 << 30,
             expected_sha256: None,
+            projector: None,
         }
     }
 
@@ -110,9 +128,18 @@ impl GgufPreflight {
         self.model_bytes
     }
 
+    /// Attach vision metadata without repeating the verified language artifact preparation.
+    /// Projector bytes are still opened and verified lazily on its owner thread.
+    pub fn with_projector(mut self, projector: GgufProjectorOptions) -> Result<Self> {
+        projector.validate()?;
+        self.options.projector = Some(projector);
+        Ok(self)
+    }
+
     fn check_loading_cancellation(&self, cancellation: &CancellationToken) -> Result<()> {
-        self.cancellation.bail_if_cancelled()?;
-        cancellation.bail_if_cancelled()
+        bail_if_cancelled(&self.cancellation)?;
+        bail_if_cancelled(cancellation)?;
+        Ok(())
     }
 }
 
@@ -141,7 +168,10 @@ pub struct GgufAudit {
 
 #[derive(Clone, Debug)]
 pub struct GgufGenerationOptions {
-    pub max_new_tokens: usize,
+    /// None continues until EOS, cancellation or timeout.
+    pub max_new_tokens: Option<usize>,
+    pub strict: bool,
+    pub context_tokens: Option<u32>,
     pub timeout: Option<Duration>,
     pub cancellation: Option<CancellationToken>,
     pub temperature: f32,
@@ -154,7 +184,9 @@ pub struct GgufGenerationOptions {
 impl Default for GgufGenerationOptions {
     fn default() -> Self {
         Self {
-            max_new_tokens: 64,
+            max_new_tokens: None,
+            strict: false,
+            context_tokens: None,
             timeout: None,
             cancellation: None,
             temperature: 0.0,
@@ -179,25 +211,119 @@ pub struct GgufGenerationReport {
     pub generated_text: String,
     pub prompt_token_count: usize,
     pub prompt_token_ids: Vec<usize>,
+    /// Image embedding positions, included in `prompt_token_count` and represented by pad IDs.
+    pub image_token_count: usize,
     pub stop_reason: String,
     pub prefill_ms: f64,
     pub decode_ms: f64,
 }
 
+/// Label logits from the final assistant-prefix position, without autoregressive generation.
+#[derive(Clone, Debug, Facet)]
+pub struct GgufScoreReport {
+    pub label_token_ids: Vec<usize>,
+    pub label_logits: Vec<f32>,
+    pub prompt_token_count: usize,
+    pub prompt_token_ids: Vec<usize>,
+    pub image_token_count: usize,
+    pub prefill_ms: f64,
+    pub context_capacity_tokens: usize,
+}
+
+/// Allocation accounting and live driver memory; driver readings include other applications.
+/// Each exact `_bytes` value has a rounded `_human` sibling using binary (IEC) units.
+#[derive(Clone, Debug, Facet)]
+pub struct GgufMemoryReport {
+    pub trained_context_tokens: u32,
+    pub context_capacity_tokens: usize,
+    pub max_sequences: usize,
+    pub prefill_batch_size: usize,
+    pub weights_bytes: usize,
+    pub weights_human: String,
+    pub attention_cache_bytes: usize,
+    pub attention_cache_human: String,
+    pub recurrent_state_bytes: usize,
+    pub recurrent_state_human: String,
+    pub mutable_arena_bytes: usize,
+    pub mutable_arena_human: String,
+    pub cuda_scratch_bytes: usize,
+    pub cuda_scratch_human: String,
+    pub resident_allocated_bytes: usize,
+    pub resident_allocated_human: String,
+    pub vision_allocated_bytes: usize,
+    pub vision_allocated_human: String,
+    pub cache_reconfigurations: usize,
+    pub active: Vec<GgufRequestMemoryReport>,
+    pub activation_reserve_bytes: usize,
+    pub activation_reserve_human: String,
+    pub configured_vram_reserve_bytes: u64,
+    pub configured_vram_reserve_human: String,
+    pub effective_vram_reserve_bytes: u64,
+    pub effective_vram_reserve_human: String,
+    pub cuda_free_bytes: u64,
+    pub cuda_free_human: String,
+    pub cuda_total_bytes: u64,
+    pub cuda_total_human: String,
+    pub cuda_used_bytes: u64,
+    pub cuda_used_human: String,
+    pub active_requests: usize,
+    pub queued_requests: usize,
+    pub suspended_requests: usize,
+    pub batched_prefill_steps: u64,
+    pub last_prefill_batch_width: usize,
+    pub max_prefill_batch_width: usize,
+    pub batched_decode_steps: u64,
+    pub last_decode_batch_width: usize,
+    pub max_decode_batch_width: usize,
+}
+
+fn format_memory_bytes(bytes: impl humansize::ToF64 + humansize::Unsigned) -> String {
+    humansize::format_size(bytes, humansize::BINARY)
+}
+
+#[derive(Clone, Debug, Facet)]
+pub struct GgufRequestMemoryReport {
+    pub request_id: u64,
+    pub phase: String,
+    pub input_positions: usize,
+    pub generated_tokens: usize,
+    pub retained_positions: usize,
+    pub occupied_cache_positions: usize,
+    pub continuation_capacity: usize,
+    pub max_new_tokens: Option<usize>,
+    pub replay_count: usize,
+}
 enum Reply {
     Token { id: usize, text: String },
     Done(Result<GgufGenerationReport>),
+    Scored(Result<GgufScoreReport>),
 }
 
 struct GenerateJob {
-    prompt: String,
+    started: Instant,
+    dispatch: tracing::Dispatch,
+    span: tracing::Span,
+    prompt: GenerationPrompt,
+    labels: Option<Vec<String>>,
     options: GgufGenerationOptions,
     stop: CancellationToken,
     replies: mpsc::SyncSender<Reply>,
 }
 
+enum GenerationPrompt {
+    Text(String),
+    Parts(Vec<GgufPromptPart>),
+}
+
 enum Command {
     Generate(GenerateJob),
+    ConfigureProjector {
+        projector: GgufProjectorOptions,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    MemoryReport {
+        reply: mpsc::SyncSender<Result<GgufMemoryReport>>,
+    },
     Shutdown,
 }
 
@@ -254,10 +380,24 @@ pub struct GgufRuntime {
     owner: Arc<Owner>,
 }
 
+pub(crate) fn bail_if_cancelled(
+    token: &CancellationToken,
+) -> std::result::Result<(), teamy_cancellation::CancellationError> {
+    if token.is_cancelled() {
+        Err(teamy_cancellation::CancellationError::new(
+            token
+                .cancellation_reason()
+                .unwrap_or_else(|| String::from("Operation cancelled")),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 impl GgufRuntime {
     pub fn load(options: GgufLoadOptions, cancellation: CancellationToken) -> Result<Self> {
         validate_load(&options)?;
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(&cancellation)?;
         validate_cuda_startup(&options)?;
         let preflight = Self::preflight(options, &cancellation)?;
         Self::load_preflight(preflight, cancellation)
@@ -281,29 +421,45 @@ impl GgufRuntime {
     ) -> Result<Self> {
         preflight.check_loading_cancellation(&cancellation)?;
         validate_cuda_startup(&preflight.options)?;
-        let (commands, receiver) = mpsc::sync_channel(1);
+        let (commands, receiver) = mpsc::sync_channel(64);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let load_dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let load_span = tracing::Span::current();
         let thread = thread::Builder::new()
             .name("teamy-gguf-cuda-owner".into())
             .spawn(move || {
-                let prepared = prepare(preflight, cancellation);
+                let projector = preflight.options.projector.clone();
+                let device_id = preflight.options.device_id;
+                let batch_wait = preflight.options.batch_wait;
+                let max_sequences = preflight.options.max_sequences;
+                let vram_reserve_bytes = preflight.options.vram_reserve_bytes;
+                let prepared = tracing::dispatcher::with_default(&load_dispatch, || {
+                    load_span.in_scope(|| prepare(preflight, cancellation))
+                });
+                // Do not attach future jobs to the request that first loaded this owner.
+                drop(load_span);
+                drop(load_dispatch);
                 match prepared {
-                    Ok((mut session, audit)) => {
+                    Ok((session, audit)) => {
+                        let vision = multimodal::VisionOwner::new(
+                            projector,
+                            device_id,
+                            audit.embedding_length,
+                        );
                         if ready_sender.send(Ok(audit)).is_err() {
                             return;
                         }
-                        while let Ok(command) = receiver.recv() {
-                            match command {
-                                Command::Shutdown => break,
-                                Command::Generate(job) => {
-                                    let report = generate(&mut session, &job);
-                                    let _ = job.replies.send(Reply::Done(report));
-                                }
-                            }
-                        }
+                        scheduling::serve(
+                            session,
+                            vision,
+                            receiver,
+                            batch_wait,
+                            max_sequences,
+                            vram_reserve_bytes,
+                        );
                     }
                     Err(error) => {
-                        let _ = ready_sender.send(Err(error.to_string()));
+                        let _ = ready_sender.send(Err(error));
                     }
                 }
             })
@@ -322,7 +478,7 @@ impl GgufRuntime {
             other => {
                 let _ = thread.join();
                 Err(match other {
-                    Ok(Err(error)) => eyre!(error),
+                    Ok(Err(error)) => error,
                     Err(error) => error,
                     Ok(Ok(_)) => unreachable!(),
                 })
@@ -335,6 +491,20 @@ impl GgufRuntime {
         &self.owner.audit
     }
 
+    /// Enable lazy vision on an existing resident language session without reloading weights.
+    /// A loaded tower's identity cannot change; acquire the service GPU gate before calling.
+    pub fn configure_projector(&self, projector: GgufProjectorOptions) -> Result<()> {
+        projector.validate()?;
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.owner
+            .commands
+            .try_send(Command::ConfigureProjector { projector, reply })
+            .map_err(|error| eyre!("GGUF owner queue is unavailable or full: {error}"))?;
+        receiver
+            .recv()
+            .map_err(|_| eyre!("GGUF owner stopped while configuring the projector"))?
+    }
+
     /// `rendered_prompt` is a complete template-rendered prompt; no chat-template guess occurs here.
     /// Events are delivered on the caller's thread. They concatenate to the final decoded text;
     /// the final event is buffered until the next token or stop, preserving split UTF-8 sequences.
@@ -345,11 +515,110 @@ impl GgufRuntime {
         sink: &mut dyn FnMut(usize, &str) -> Result<()>,
     ) -> Result<GgufGenerationReport> {
         options.validate(rendered_prompt)?;
+        self.submit_generation(
+            GenerationPrompt::Text(rendered_prompt.into()),
+            options,
+            sink,
+        )
+    }
+
+    /// Text parts contain complete server-owned chat framing and vision start/end markers.
+    /// Images are RGB8 pixels, never paths or reinterpreted prompt text. Text IDs are compared
+    /// against `expected_prompt_token_ids`; the report expands image positions to pad IDs.
+    pub fn generate_parts_with_events(
+        &self,
+        parts: &[GgufPromptPart],
+        options: GgufGenerationOptions,
+        sink: &mut dyn FnMut(usize, &str) -> Result<()>,
+    ) -> Result<GgufGenerationReport> {
+        multimodal::validate_parts(parts, &options)?;
+        if !parts
+            .iter()
+            .any(|part| matches!(part, GgufPromptPart::Image(_)))
+        {
+            let text = parts
+                .iter()
+                .filter_map(|part| match part {
+                    GgufPromptPart::Text(text) => Some(text.as_str()),
+                    GgufPromptPart::Image(_) => None,
+                })
+                .collect::<String>();
+            return self.generate_with_events(&text, options, sink);
+        }
+        self.submit_generation(GenerationPrompt::Parts(parts.to_vec()), options, sink)
+    }
+
+    /// Schedule scoring through the same resident weights and slots as generation.
+    /// Labels are encoded by the verified GGUF vocabulary and must be distinct single tokens.
+    pub fn score_parts(
+        &self,
+        parts: &[GgufPromptPart],
+        labels: &[String],
+        options: GgufGenerationOptions,
+    ) -> Result<GgufScoreReport> {
+        multimodal::validate_parts(parts, &options)?;
+        ensure!(!labels.is_empty(), "Decision requires at least one label");
         check(&options, &CancellationToken::new(), Instant::now())?;
         let stop = CancellationToken::new();
         let (replies, receiver) = mpsc::sync_channel(8);
         let job = GenerateJob {
-            prompt: rendered_prompt.into(),
+            started: Instant::now(),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
+            prompt: GenerationPrompt::Parts(parts.to_vec()),
+            labels: Some(labels.to_vec()),
+            options: options.clone(),
+            stop: stop.clone(),
+            replies,
+        };
+        self.owner
+            .commands
+            .try_send(Command::Generate(job))
+            .map_err(|error| eyre!("GGUF owner queue is unavailable or full: {error}"))?;
+        loop {
+            if let Some(cancellation) = &options.cancellation
+                && let Err(error) = check_cancellation(cancellation)
+            {
+                stop.request_cancel("Caller cancelled decision scoring");
+                return Err(error);
+            }
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(Reply::Scored(result)) => return result,
+                Ok(_) => return Err(eyre!("Unexpected generation reply to decision scoring")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(eyre!("GGUF owner stopped during decision scoring"));
+                }
+            }
+        }
+    }
+
+    /// Query at an owner scheduling boundary, including while requests are running.
+    pub fn memory_report(&self) -> Result<GgufMemoryReport> {
+        let (reply, receiver) = mpsc::sync_channel(1);
+        self.owner
+            .commands
+            .try_send(Command::MemoryReport { reply })
+            .map_err(|error| eyre!("GGUF owner queue is unavailable or full: {error}"))?;
+        receiver
+            .recv()
+            .map_err(|_| eyre!("GGUF owner stopped while reporting memory"))?
+    }
+    fn submit_generation(
+        &self,
+        prompt: GenerationPrompt,
+        options: GgufGenerationOptions,
+        sink: &mut dyn FnMut(usize, &str) -> Result<()>,
+    ) -> Result<GgufGenerationReport> {
+        check(&options, &CancellationToken::new(), Instant::now())?;
+        let stop = CancellationToken::new();
+        let (replies, receiver) = mpsc::sync_channel(8);
+        let job = GenerateJob {
+            started: Instant::now(),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            span: tracing::Span::current(),
+            prompt,
+            labels: None,
             options: options.clone(),
             stop: stop.clone(),
             replies,
@@ -373,6 +642,7 @@ impl GgufRuntime {
                     }
                 }
                 Ok(Reply::Done(result)) => return result,
+                Ok(Reply::Scored(_)) => return Err(eyre!("Unexpected scoring reply")),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(eyre!("GGUF owner stopped during generation"));
@@ -388,13 +658,13 @@ fn prepare_preflight(
 ) -> Result<GgufPreflight> {
     let started = Instant::now();
     validate_load(&options)?;
-    cancellation.bail_if_cancelled()?;
+    bail_if_cancelled(cancellation)?;
     // Hold the same ordinary-write exclusion from verification through mapping.
     // This does not protect against privileged writers or pre-existing mappings.
     let mut model_file = open_model_for_verification(&options.model_path)?;
     let model_bytes = model_file.metadata()?.len();
     let (model_sha256, model_identity_verification, verified_mapping) = {
-        let _span = tracing::info_span!("gguf_verify_identity", model_bytes).entered();
+        let _span = tracing::debug_span!("gguf_verify_identity", model_bytes).entered();
         if let Some(expected) = &options.expected_sha256 {
             ensure!(
                 expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -410,8 +680,9 @@ fn prepare_preflight(
                 model_bytes == ORCA_GGUF_BYTES,
                 "GGUF size differs from the frozen identity"
             );
-            let mapping =
-                Arc::new(MappedRegion::map_file(&options.model_path).map_err(makepad_error)?);
+            let mapping = Arc::new(
+                MappedRegion::map_file(&options.model_path).map_err(|error| eyre!(error))?,
+            );
             let commitment = orca_chunk_commitment();
             let receipt =
                 chunk_verification::verify_chunks(mapping.as_slice(), &commitment, cancellation)?;
@@ -440,12 +711,12 @@ fn prepare_preflight(
             (sha256, "full-sha256".into(), None)
         }
     };
-    cancellation.bail_if_cancelled()?;
+    bail_if_cancelled(cancellation)?;
     let model = {
-        let _span = tracing::info_span!("gguf_load_model", model_bytes).entered();
+        let _span = tracing::debug_span!("gguf_load_model", model_bytes).entered();
         LlamaModel::load(&options.model_path).map_err(makepad_error)?
     };
-    cancellation.bail_if_cancelled()?;
+    bail_if_cancelled(cancellation)?;
     ensure!(
         model.architecture == LlamaArchitecture::Qwen35,
         "This slice supports dense qwen35 GGUF architecture only"
@@ -468,7 +739,7 @@ fn prepare_preflight(
     );
     // MTP is intentionally disabled. Weight inventory and CUDA buffers retain GGUF quantization.
     ensure!(!model.load_mtp(), "Unexpected MTP execution policy");
-    cancellation.bail_if_cancelled()?;
+    bail_if_cancelled(cancellation)?;
     Ok(GgufPreflight {
         options,
         cancellation: cancellation.clone(),
@@ -494,8 +765,16 @@ fn prepare(
     let options = &preflight.options;
     let model = &preflight.model;
     let main_layers = preflight.main_layers;
+    let (initial_context, initial_sequences) = scheduling::initial_geometry(
+        model,
+        preflight.model_bytes,
+        options.max_context,
+        options.max_sequences,
+        options.strict,
+        options.vram_reserve_bytes,
+    )?;
     let session = {
-        let _span = tracing::info_span!(
+        let _span = tracing::debug_span!(
             "gguf_prepare_session",
             main_layers,
             max_context = options.max_context,
@@ -526,7 +805,8 @@ fn prepare(
             }
         };
         let config = LlamaSessionConfig {
-            max_context: Some(options.max_context),
+            max_context: Some(initial_context),
+            max_sequences: initial_sequences,
             prefill_batch_size: options.prefill_batch_size,
             spec_draft_max: 0,
             ..LlamaSessionConfig::default()
@@ -571,110 +851,13 @@ fn prepare(
         actual_device_name,
         quantized_weight_residency: true,
         cpu_fallback: false,
-        max_context: options.max_context,
+        max_context: initial_context,
         prefill_batch_size: options.prefill_batch_size,
         load_ms: preflight.started.elapsed().as_secs_f64() * 1000.0,
     };
-    tracing::info!(device = %audit.actual_device_name, architecture = %audit.architecture,
+    tracing::debug!(device = %audit.actual_device_name, architecture = %audit.architecture,
         "Resident GGUF CUDA session prepared");
     Ok((session, audit))
-}
-
-fn generate(session: &mut LlamaSession, job: &GenerateJob) -> Result<GgufGenerationReport> {
-    let started = Instant::now();
-    check(&job.options, &job.stop, started)?;
-    session.reset().map_err(makepad_error)?;
-    let token_ids = session
-        .vocab()
-        .tokenize(&job.prompt, false, true)
-        .map_err(makepad_error)?;
-    ensure!(
-        !token_ids.is_empty(),
-        "Rendered prompt tokenized to an empty sequence"
-    );
-    let prompt_token_ids = token_ids
-        .iter()
-        .copied()
-        .map(|id| usize::try_from(id).map_err(|_| eyre!("Prompt contains a negative token ID")))
-        .collect::<Result<Vec<_>>>()?;
-    validate_prompt_identity(
-        &prompt_token_ids,
-        job.options.expected_prompt_token_ids.as_deref(),
-    )?;
-    ensure!(
-        token_ids
-            .len()
-            .checked_add(job.options.max_new_tokens)
-            .is_some_and(|length| length <= session.max_context()),
-        "Prompt and requested completion exceed the resident context limit"
-    );
-    let prefill_started = Instant::now();
-    for batch in token_ids.chunks(session.config().prefill_batch_size) {
-        check(&job.options, &job.stop, started)?;
-        session.append_tokens(batch).map_err(makepad_error)?;
-        check(&job.options, &job.stop, started)?;
-    }
-    let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.0;
-    let decode_started = Instant::now();
-    let mut sampler = LlamaSamplerState::new(job.options.seed);
-    let parameters = LlamaSamplingParams {
-        temperature: job.options.temperature,
-        top_p: job.options.top_p,
-        seed: job.options.seed,
-        ..LlamaSamplingParams::default()
-    };
-    let mut decoder = session.vocab().text_decoder();
-    let mut pending: Option<(usize, String)> = None;
-    let mut generated_token_ids = Vec::new();
-    let mut generated_text = String::new();
-    let mut stop_reason = "max-new-tokens".to_string();
-    for _ in 0..job.options.max_new_tokens {
-        check(&job.options, &job.stop, started)?;
-        let result = session
-            .continue_sampled_with(1, parameters, &mut sampler)
-            .map_err(makepad_error)?;
-        check(&job.options, &job.stop, started)?;
-        for token in result.token_ids {
-            let id =
-                usize::try_from(token).map_err(|_| eyre!("Model emitted a negative token ID"))?;
-            let text = decoder
-                .push_token(session.vocab(), token)
-                .ok_or_else(|| eyre!("Model token is outside vocabulary"))?;
-            generated_text.push_str(&text);
-            generated_token_ids.push(id);
-            if let Some((id, text)) = pending.take() {
-                send_token(job, id, text)?;
-            }
-            pending = Some((id, text));
-        }
-        match result.stop_reason {
-            LlamaStopReason::MaxNewTokens => {}
-            LlamaStopReason::EndOfSequence => {
-                stop_reason = "end-of-sequence".into();
-                break;
-            }
-            LlamaStopReason::PaddingToken => {
-                stop_reason = "padding-token".into();
-                break;
-            }
-        }
-    }
-    let tail = decoder.finish();
-    generated_text.push_str(&tail);
-    if let Some((id, mut text)) = pending {
-        text.push_str(&tail);
-        send_token(job, id, text)?;
-    }
-    check(&job.options, &job.stop, started)?;
-    Ok(GgufGenerationReport {
-        generated_token_ids,
-        generated_text,
-        prompt_token_count: token_ids.len(),
-        prompt_token_ids,
-        stop_reason,
-        prefill_ms,
-        decode_ms: decode_started.elapsed().as_secs_f64() * 1000.0,
-    })
 }
 
 fn validate_prompt_identity(actual: &[usize], expected: Option<&[usize]>) -> Result<()> {
@@ -685,12 +868,6 @@ fn validate_prompt_identity(actual: &[usize], expected: Option<&[usize]>) -> Res
         );
     }
     Ok(())
-}
-
-fn send_token(job: &GenerateJob, id: usize, text: String) -> Result<()> {
-    job.replies
-        .send(Reply::Token { id, text })
-        .map_err(|_| eyre!("Generated-token recipient disconnected"))
 }
 
 fn check(
@@ -724,9 +901,14 @@ fn check_cancellation(token: &CancellationToken) -> Result<()> {
 fn validate_load(options: &GgufLoadOptions) -> Result<()> {
     validate_context_tokens(options.max_context)?;
     ensure!(
-        (1..=256).contains(&options.prefill_batch_size) && options.device_id >= 0,
+        (1..=256).contains(&options.prefill_batch_size)
+            && options.device_id >= 0
+            && options.max_sequences > 0,
         "Invalid GGUF context, prefill batch size or device ordinal"
     );
+    if let Some(projector) = &options.projector {
+        projector.validate()?;
+    }
     Ok(())
 }
 
@@ -753,10 +935,8 @@ fn validate_cuda_startup(options: &GgufLoadOptions) -> Result<()> {
 
 fn validate_generation(prompt: &str, options: &GgufGenerationOptions) -> Result<()> {
     ensure!(
-        !prompt.is_empty()
-            && prompt.len() <= 1024 * 1024
-            && (1..=4096).contains(&options.max_new_tokens),
-        "Empty/oversized prompt or invalid generation token bound"
+        !prompt.is_empty() && options.max_new_tokens.is_none_or(|tokens| tokens > 0),
+        "Empty prompt or invalid generation token bound"
     );
     ensure!(
         options.timeout.is_none_or(|duration| !duration.is_zero())
@@ -784,8 +964,8 @@ fn configured_device() -> Result<i32> {
     }
 }
 
-fn makepad_error(error: impl std::fmt::Display) -> eyre::Report {
-    eyre!("{error}")
+fn makepad_error(error: impl std::error::Error + Send + Sync + 'static) -> eyre::Report {
+    gpu_resource_error::classify(eyre::Report::new(error))
 }
 
 fn open_model_for_verification(path: &Path) -> Result<File> {
@@ -817,7 +997,7 @@ fn hash_reader(file: &mut File, cancellation: &CancellationToken) -> Result<Stri
     let mut digest_duration = Duration::ZERO;
     let mut total_bytes = 0u64;
     loop {
-        cancellation.bail_if_cancelled()?;
+        bail_if_cancelled(cancellation)?;
         let read_started = Instant::now();
         let read = file.read(&mut bytes)?;
         read_duration += read_started.elapsed();
@@ -841,6 +1021,45 @@ fn hash_reader(file: &mut File, cancellation: &CancellationToken) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_memory_byte_field_has_a_human_string_sibling() {
+        use facet::{Type, UserType};
+        let Type::User(UserType::Struct(structure)) = GgufMemoryReport::SHAPE.ty else {
+            panic!("Expected a memory report struct")
+        };
+        let byte_fields: Vec<_> = structure
+            .fields
+            .iter()
+            .filter(|field| field.effective_name().ends_with("_bytes"))
+            .collect();
+        assert_eq!(byte_fields.len(), 13);
+        for field in byte_fields {
+            let prefix = field.effective_name().strip_suffix("_bytes").unwrap();
+            let name = format!("{prefix}_human");
+            let human = structure
+                .fields
+                .iter()
+                .find(|candidate| candidate.effective_name() == name)
+                .unwrap_or_else(|| panic!("{} is missing {name}", field.effective_name()));
+            assert_eq!(
+                human.shape().id,
+                String::SHAPE.id,
+                "{name} must be a string"
+            );
+        }
+    }
+
+    #[test]
+    fn human_memory_sizes_use_binary_units_and_handle_zero_and_large_values() {
+        assert_eq!(format_memory_bytes(0usize), "0 B");
+        assert_eq!(format_memory_bytes(1024usize), "1 KiB");
+        assert_eq!(format_memory_bytes(24u64 << 30), "24 GiB");
+        let exact = u64::MAX;
+        assert_eq!(format_memory_bytes(exact), "16 EiB");
+        assert_eq!(exact, 18_446_744_073_709_551_615);
+    }
+
     #[test]
     fn frozen_orca_chunk_table_matches_the_compiled_canonical_commitment() {
         let table = orca_chunk_commitment();
@@ -858,15 +1077,25 @@ mod tests {
         );
     }
     #[test]
+    fn gguf_load_constructors_use_the_shared_prefill_default() {
+        assert_eq!(DEFAULT_PREFILL_TOKENS, 64);
+        for options in [
+            GgufLoadOptions::new("example.gguf".into()),
+            GgufLoadOptions::orca_qwen_q4("example.gguf".into()),
+        ] {
+            assert_eq!(options.prefill_batch_size, DEFAULT_PREFILL_TOKENS);
+        }
+    }
+    #[test]
     fn configured_context_has_explicit_allocation_bounds() {
         assert_eq!(
             GgufLoadOptions::new("example.gguf".into()).max_context,
             8192
         );
-        for context in [128, 1024, 8192, 32768] {
+        for context in [1, 127, 128, 1024, 8192, 32768, 262144, 524288] {
             validate_context_tokens(context).unwrap();
         }
-        for context in [0, 127, 32769, u32::MAX] {
+        for context in [0, u32::MAX] {
             assert!(validate_context_tokens(context).is_err());
         }
     }
@@ -882,7 +1111,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let missing = directory.path().join("no-such-model.gguf");
         let mut options = GgufLoadOptions::new(missing.clone());
-        options.max_context = 127;
+        options.max_context = 0;
         let error = GgufRuntime::preflight(options, &CancellationToken::new()).unwrap_err();
         assert!(error.to_string().contains("--context-tokens"));
         let mut options = GgufLoadOptions::new(missing.clone());
@@ -934,8 +1163,8 @@ mod tests {
         assert!(options.validate("fixture").is_err());
         options.timeout = Some(Duration::from_millis(1));
         assert!(options.validate("fixture").is_ok());
-        options.max_new_tokens = 4097;
-        assert!(options.validate("fixture").is_err());
+        options.max_new_tokens = Some(4097);
+        assert!(options.validate("fixture").is_ok());
     }
     #[test]
     fn cancellation_stops_at_boundary() {

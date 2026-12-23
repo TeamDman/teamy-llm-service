@@ -4,23 +4,48 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
+use crate::cli::log_format::LogFormat;
 #[cfg(test)]
 use eyre::ensure;
 use eyre::{Result, bail};
 use teamy_cancellation::{CancellationToken, StopAfterArgs};
-use tracing_subscriber::filter::FilterExt;
+
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, Registry};
+
+mod source_aware;
+mod source_sink_filter;
+use source_sink_filter::SourceSinkFilter;
+
+/// Reserved for records already admitted by the owned child's tracing filter.
+pub(crate) const SOURCE_FILTERED_WORKER_TARGET: &str = "teamy_llm::worker::filtered";
+/// Private stderr transport marker, removed before a worker record is replayed.
+pub(crate) const WORKER_SPAN_CLOSE_PREFIX: &str = "TEAMY_LLM_WORKER_SPAN_CLOSE ";
+/// Source identity precedes formatted span context on the private worker stream.
+pub(crate) const WORKER_TARGET_PREFIX: &str = "TEAMY_LLM_WORKER_TARGET ";
+
+pub(crate) fn source_authorized_replay(meta: &tracing::Metadata<'_>) -> bool {
+    meta.target() == crate::remote_logging::REMOTE_LOG_TARGET
+        || meta.target() == SOURCE_FILTERED_WORKER_TARGET
+}
 
 #[derive(Debug, Default)]
 pub struct LoggingOptions {
     pub debug: bool,
     pub filter: Option<String>,
     pub file: Option<PathBuf>,
-    /// Interactive panes render text themselves; ordinary terminal logs retain color.
+    pub format: Option<LogFormat>,
+    pub file_filter: Option<String>,
+    pub file_format: Option<LogFormat>,
+    pub daemon_filter: Option<String>,
+    /// A real TUI converts formatter SGR into Ratatui styles; scripts stay plain.
     pub ansi: Option<bool>,
+    /// The owned relay uses single-line records consumed by its parent's parser.
+    pub compact_worker: bool,
+    /// Identify ordinary logs emitted by the independently started server.
+    pub local_daemon: bool,
 }
 
 impl LoggingOptions {
@@ -63,26 +88,30 @@ impl LoggingOptions {
                 _ => cursor += 1,
             }
         }
-        ensure!(
-            !(result.debug && result.filter.is_some()),
-            "cannot specify a log filter with --debug"
-        );
+
         Ok(result)
+    }
+
+    fn daemon_request_directive(&self) -> &str {
+        self.daemon_filter
+            .as_deref()
+            .or(self.filter.as_deref())
+            .unwrap_or("debug")
     }
 
     fn filter(&self) -> Result<EnvFilter> {
         let inherited = std::env::var("RUST_LOG").ok();
         let value = self.filter_directive(inherited.as_deref());
-        Ok(EnvFilter::try_new(value)?)
+        Ok(EnvFilter::builder().with_regex(false).parse(value)?)
     }
 
     pub(crate) fn filter_directive(&self, inherited: Option<&str>) -> String {
         if let Some(explicit) = &self.filter {
             explicit.clone()
         } else if self.debug {
-            "warn,teamy_llm=debug".into()
+            "debug".into()
         } else {
-            inherited.unwrap_or("warn,teamy_llm=info").into()
+            inherited.unwrap_or("info").into()
         }
     }
 }
@@ -92,17 +121,64 @@ pub fn install(
     stop_after: &StopAfterArgs,
     cancellation: CancellationToken,
 ) -> Result<()> {
-    let keep_event = || {
-        tracing_subscriber::filter::filter_fn(|meta| {
-            meta.fields().field("tracy.frame_mark").is_none()
-        })
+    let stderr_filter = options.filter()?;
+    let file_filter = EnvFilter::builder()
+        .with_regex(false)
+        .parse(options.file_filter.as_deref().unwrap_or("debug"))?;
+    let daemon_filter = options.daemon_filter.as_deref().unwrap_or("debug");
+    let _validated_daemon_filter = EnvFilter::builder()
+        .with_regex(false)
+        .parse(daemon_filter)?;
+    let request_filter = options.daemon_request_directive();
+    eyre::ensure!(
+        daemon_filter.len() <= 4096 && request_filter.len() <= 4096,
+        "daemon diagnostic filter exceeds 4 KiB"
+    );
+    let _validated_request_filter = EnvFilter::builder()
+        .with_regex(false)
+        .parse(request_filter)?;
+    let worker_max = if options.file.is_some() {
+        stderr_filter
+            .max_level_hint()
+            .unwrap_or(tracing::level_filters::LevelFilter::TRACE)
+            .max(
+                file_filter
+                    .max_level_hint()
+                    .unwrap_or(tracing::level_filters::LevelFilter::TRACE),
+            )
+    } else {
+        stderr_filter
+            .max_level_hint()
+            .unwrap_or(tracing::level_filters::LevelFilter::TRACE)
     };
-    let stderr = tracing_subscriber::fmt::layer()
-        .with_writer(crate::interactive::terminal_output::human_writer())
-        .log_internal_errors(false)
-        .with_ansi(options.ansi.unwrap_or_else(|| io::stderr().is_terminal()))
-        .with_span_events(FmtSpan::CLOSE)
-        .with_filter(options.filter()?.and(keep_event()));
+    let stderr_writer = crate::interactive::terminal_output::human_writer();
+    let stderr = match options.format.unwrap_or_default() {
+        LogFormat::Text => tracing_subscriber::fmt::layer()
+            .pretty()
+            // An owned child's stderr is a telemetry transport. Its explicitly
+            // marked timing records reach the parent's file, not its terminal.
+            .with_span_events(if options.compact_worker {
+                FmtSpan::CLOSE
+            } else {
+                FmtSpan::NONE
+            })
+            .event_format(source_aware::HumanEventFormat {
+                compact_worker: options.compact_worker,
+                local_daemon: options.local_daemon,
+            })
+            .with_writer(stderr_writer)
+            .log_internal_errors(false)
+            .with_ansi(options.ansi.unwrap_or_else(|| io::stderr().is_terminal()))
+            .with_filter(SourceSinkFilter::new(stderr_filter, true))
+            .boxed(),
+        LogFormat::Ndjson => tracing_subscriber::fmt::layer()
+            .json()
+            .with_ansi(false)
+            .log_internal_errors(false)
+            .with_writer(stderr_writer)
+            .with_filter(SourceSinkFilter::new(stderr_filter, true))
+            .boxed(),
+    };
     let file_layer = if let Some(path) = &options.file {
         if path.is_dir() {
             bail!("--log-file requires an explicit file path in this CLI");
@@ -110,17 +186,25 @@ pub fn install(
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        // Retain an existing capture; an explicit log destination is never truncated.
         let file = Mutex::new(OpenOptions::new().create(true).append(true).open(path)?);
         let writer = BoxMakeWriter::new(file);
-        Some(
-            tracing_subscriber::fmt::layer()
+        Some(match options.file_format.unwrap_or(LogFormat::Ndjson) {
+            LogFormat::Ndjson => tracing_subscriber::fmt::layer()
                 .json()
                 .with_ansi(false)
+                .log_internal_errors(false)
                 .with_span_events(FmtSpan::CLOSE)
                 .with_writer(writer)
-                .with_filter(options.filter()?.and(keep_event())),
-        )
+                .with_filter(SourceSinkFilter::new(file_filter, false))
+                .boxed(),
+            LogFormat::Text => tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .log_internal_errors(false)
+                .with_span_events(FmtSpan::CLOSE)
+                .with_writer(writer)
+                .with_filter(SourceSinkFilter::new(file_filter, false))
+                .boxed(),
+        })
     } else {
         None
     };
@@ -128,15 +212,20 @@ pub fn install(
         .with(tracing_error::ErrorLayer::default())
         .with(stderr)
         .with(file_layer)
+        .with(teamy_llm_service::request_logs::RequestTraceLayer)
         .with(stop_after.stop_after_span_layer(cancellation));
     #[cfg(feature = "tracy")]
     let subscriber = subscriber.with(tracing_tracy::TracyLayer::default().with_filter(
         EnvFilter::try_new("trace,cranelift_codegen=warn,cubecl=info")?,
     ));
     tracing::subscriber::set_global_default(subscriber)?;
+    if options.local_daemon {
+        teamy_llm_service::request_logs::configure_daemon_filter(daemon_filter)?;
+    }
+    let _ = DAEMON_REQUEST_FILTER.set(request_filter.to_owned());
     // The child captures native stderr as well as tracing. Only the parent
     // opens an optional NDJSON destination; no environment mutation is needed.
-    let _ = WORKER_FILTER.set(options.filter_directive(std::env::var("RUST_LOG").ok().as_deref()));
+    let _ = WORKER_FILTER.set(worker_max.to_string().to_ascii_lowercase());
     let _ = WORKER_STOP_AFTER.set(stop_after.stop_after_span.clone());
     tracing::debug!(debug = options.debug, "diagnostic logging initialized");
     Ok(())
@@ -145,6 +234,14 @@ pub fn install(
 static WORKER_FILTER: OnceLock<String> = OnceLock::new();
 pub(crate) fn worker_filter() -> Option<&'static str> {
     WORKER_FILTER.get().map(String::as_str)
+}
+/// Client request selection is independent of inherited RUST_LOG and --debug.
+static DAEMON_REQUEST_FILTER: OnceLock<String> = OnceLock::new();
+pub(crate) fn effective_filter() -> String {
+    DAEMON_REQUEST_FILTER
+        .get()
+        .cloned()
+        .unwrap_or_else(|| "debug".into())
 }
 static WORKER_STOP_AFTER: OnceLock<Option<String>> = OnceLock::new();
 pub(crate) fn worker_stop_after() -> Option<&'static str> {
@@ -160,7 +257,7 @@ mod tests {
             debug: true,
             ..LoggingOptions::default()
         };
-        assert_eq!(debug.filter_directive(Some("warn")), "warn,teamy_llm=debug");
+        assert_eq!(debug.filter_directive(Some("warn")), "debug");
         let explicit = LoggingOptions {
             filter: Some("trace".into()),
             ..LoggingOptions::default()
@@ -185,7 +282,6 @@ mod tests {
     fn malformed_or_conflicting_filters_fail() {
         for case in [
             vec!["--log-filter"],
-            vec!["--debug", "--log-level", "trace"],
             vec!["--log-level", "info", "--log-filter", "debug"],
         ] {
             let mut args = case.into_iter().map(String::from).collect();
@@ -193,3 +289,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod routing_tests;

@@ -1,4 +1,4 @@
-//! Repeatable data-driven sessions using the same resident worker as the TUI.
+//! Repeatable data-driven sessions using the same resident worker and conversation as the line prompt.
 use super::{
     decision_config,
     engine::InteractiveEngine,
@@ -129,12 +129,15 @@ pub(super) async fn run_script(
             }
         }
     }
-    let mut engine = InteractiveEngine::spawn(cancellation.clone()).await?;
+    let mut engine =
+        InteractiveEngine::spawn(cancellation.clone(), args.execution.endpoint()?).await?;
+    let mut conversation = super::conversation::Conversation::default();
     let execution = async {
         for action in script.actions {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(&cancellation)?;
+            let user = match &action { ScriptAction::Prompt(action) => Some(action.text.clone()), _ => None };
             let (command, mode, cancel_after_ms) = match action {
-                ScriptAction::Prompt(action) => (WorkerAction::Prompt { request: prompt_request(&args, &service, action.text)? }, "prompt", action.cancel_after_ms),
+                ScriptAction::Prompt(action) => (WorkerAction::Prompt { request: conversation.prepare(prompt_request(&args, &service, action.text)?)? }, "prompt", action.cancel_after_ms),
                 ScriptAction::Decide(action) => (WorkerAction::Decide { config: decision_config(&args)?, request_json: action.request_json }, "decide", action.cancel_after_ms),
             };
             let started = Instant::now();
@@ -147,7 +150,7 @@ pub(super) async fn run_script(
                 tokio::select! {
                     _ = super::wait_cancelled(&cancellation) => {
                         engine.cancel(id).await?;
-                        cancellation.bail_if_cancelled()?;
+                        crate::bail_if_cancelled(&cancellation)?;
                     }
                     _ = &mut deadline, if cancel_after_ms.is_some() && !cancel_sent => {
                         engine.cancel(id).await?;
@@ -157,7 +160,10 @@ pub(super) async fn run_script(
                         match reply?.event {
                             WorkerEvent::Token { .. } => { first_token_ms.get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.0); }
                             WorkerEvent::Completed { result_json, elapsed_ms } => {
-                                let result = if mode == "prompt" { SessionResult::Prompt { result: facet_json::from_str(&result_json)? } } else { SessionResult::Decide { result: Box::new(facet_json::from_str(&result_json)?) } };
+                                if cancel_sent {
+                                    break SessionOutput { version: 1, id, mode: mode.into(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0, worker_elapsed_ms: Some(elapsed_ms), first_token_ms, result: None, error: Some("Cancellation requested; completed reply omitted".into()), cancelled: true };
+                                }
+                                let result = if mode == "prompt" { SessionResult::Prompt { result: conversation.complete(user.clone().expect("prompt text"), &result_json, cancel_sent, args.thinking)? } } else { SessionResult::Decide { result: Box::new(facet_json::from_str(&result_json)?) } };
                                 break SessionOutput { version: 1, id, mode: mode.into(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0, worker_elapsed_ms: Some(elapsed_ms), first_token_ms, result: Some(result), error: None, cancelled: false };
                             }
                             WorkerEvent::Failed { message, cancelled } => break SessionOutput { version: 1, id, mode: mode.into(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0, worker_elapsed_ms: None, first_token_ms, result: None, error: Some(message), cancelled },

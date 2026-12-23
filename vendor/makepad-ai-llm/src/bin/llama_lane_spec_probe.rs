@@ -117,8 +117,8 @@ fn run_lanes(
         temperature: 0.0,
         ..LlamaSamplingParams::default()
     };
-    let mut exec = LaneExecutor::new(session, scheduler, params)
-        .with_speculation_options(speculation);
+    let mut exec =
+        LaneExecutor::new(session, scheduler, params).with_speculation_options(speculation);
 
     for (index, prompt) in prompts.iter().enumerate() {
         let tokens = vocab
@@ -315,7 +315,10 @@ fn neighbour_invariance(
     }
 
     let (_, depth) = a.last_shape.expect("checked above");
-    println!("  {width} lanes, uniform draft depth {depth}, {} rounds", a.spec_rounds);
+    println!(
+        "  {width} lanes, uniform draft depth {depth}, {} rounds",
+        a.spec_rounds
+    );
     println!("  window {window} steps, {compare} tokens of lane 1 compared");
     println!("  neighbours differ between runs (experiment is live)");
     Ok(())
@@ -516,7 +519,10 @@ fn lane_prompt(index: usize) -> String {
 /// The same length and shape of context, different content — so a neighbour
 /// varies without the width timeline varying.
 fn alt_prompt(index: usize) -> String {
-    format!("{ALT_CONTEXT}\n\n{}", ALT_QUESTIONS[index % ALT_QUESTIONS.len()])
+    format!(
+        "{ALT_CONTEXT}\n\n{}",
+        ALT_QUESTIONS[index % ALT_QUESTIONS.len()]
+    )
 }
 
 const QUESTIONS: &[&str] = &[

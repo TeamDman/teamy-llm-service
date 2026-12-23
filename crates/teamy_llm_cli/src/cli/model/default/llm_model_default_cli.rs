@@ -18,7 +18,11 @@ pub enum ModelDefaultCommand {
     Show(ModelDefaultShowCli),
 }
 impl ModelDefaultCli {
-    pub fn invoke(self, service: &TeamyLlmService, output: Option<OutputFormat>) -> Result<()> {
+    pub fn invoke(
+        self,
+        service: &TeamyLlmService,
+        output: Option<OutputFormat>,
+    ) -> Result<crate::cli::cli_output::CliOutput> {
         match self.command {
             ModelDefaultCommand::Set(args) => args.invoke(service, output),
             ModelDefaultCommand::Show(args) => args.invoke(service, output),

@@ -1253,7 +1253,12 @@ fn optional_string_array(gguf: &GgufFile, key: &str) -> Result<Option<Vec<String
         None => Ok(None),
         Some(GgufValue::Array(GgufArray::String(strings))) => strings
             .iter()
-            .map(|value| value.try_utf8().map(str::to_owned).map_err(LlamaError::from))
+            .map(|value| {
+                value
+                    .try_utf8()
+                    .map(str::to_owned)
+                    .map_err(LlamaError::from)
+            })
             .collect::<Result<Vec<_>>>()
             .map(Some),
         Some(other) => Err(LlamaError::format(format!(

@@ -288,7 +288,10 @@ fn report_columns(rows: &[Row], args: &Args) {
         "{:>5}  {:>10}  {:>12}  {:>12}  {:>12}",
         "cols", "ms/step", "ms/column", "marginal", "tok/s if all"
     );
-    println!("{:->5}  {:->10}  {:->12}  {:->12}  {:->12}", "", "", "", "", "");
+    println!(
+        "{:->5}  {:->10}  {:->12}  {:->12}  {:->12}",
+        "", "", "", "", ""
+    );
     for row in rows {
         // `marginal` is what each column past the first cost, which is the
         // number the aggregate ceiling (1/marginal) comes from.
@@ -372,7 +375,9 @@ fn measure_verify_widths(args: &Args) {
     );
     for &width in &args.verify_widths {
         if width < 2 {
-            println!("{width:>5}  (verify batches start at 2 columns; cols=1 is the solo row above)");
+            println!(
+                "{width:>5}  (verify batches start at 2 columns; cols=1 is the solo row above)"
+            );
             continue;
         }
         let config = LlamaSessionConfig {
@@ -389,7 +394,9 @@ fn measure_verify_widths(args: &Args) {
             }
         };
         if !session.speculative_enabled() {
-            println!("{width:>5}  (this gguf carries no MTP draft head — verify shape unavailable)");
+            println!(
+                "{width:>5}  (this gguf carries no MTP draft head — verify shape unavailable)"
+            );
             continue;
         }
         let prompt = filler_tokens(&session, args.fill);
@@ -453,7 +460,8 @@ fn measure_verify_widths(args: &Args) {
                 );
                 break;
             }
-            let per_round = |nanos: u64| Duration::from_nanos(nanos).as_secs_f64() * 1e3 / rounds as f64;
+            let per_round =
+                |nanos: u64| Duration::from_nanos(nanos).as_secs_f64() * 1e3 / rounds as f64;
             let ms = per_round(nanos);
             let split_cols = match split_before {
                 Some(before) => {
@@ -484,7 +492,10 @@ fn measure_verify_widths(args: &Args) {
                 split_cols,
             );
             if generated.stop_reason != LlamaStopReason::MaxNewTokens {
-                println!("{width:>5}  (window {window} stopped early: {:?})", generated.stop_reason);
+                println!(
+                    "{width:>5}  (window {window} stopped early: {:?})",
+                    generated.stop_reason
+                );
                 break;
             }
         }

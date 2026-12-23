@@ -25,12 +25,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::cuda_exec::CudaGraphOptions;
 use crate::metal_compiled::{prepare_graph, MetalGraphSession, MetalGraphTensorWrite};
 use crate::{
     BufferUsage, Context, CudaExecRuntime, CudaRawGraphSession, Graph, Op, Prec, ScaleMode,
     TensorId, TensorType, UnaryOp, GGML_ROPE_TYPE_VISION,
 };
-use crate::cuda_exec::CudaGraphOptions;
 use makepad_ai_metal::{BufferStorageMode, MetalRuntime};
 
 /// Which device the tower runs on.
@@ -277,13 +277,8 @@ pub fn preprocess_rgb8(
         )));
     }
     let align = config.align_size();
-    let (tw, th) = calc_size_preserved_ratio(
-        width,
-        height,
-        align,
-        config.min_pixels,
-        config.max_pixels,
-    );
+    let (tw, th) =
+        calc_size_preserved_ratio(width, height, align, config.min_pixels, config.max_pixels);
     let resized = resize_pad_u8(rgb, width, height, tw, th);
 
     // normalize: (v/255 - mean) / std, interleaved layout kept for parity checks
@@ -451,6 +446,68 @@ impl VisionTower {
         })
     }
 
+    /// Load on CUDA only, using the same startup-selected ordinal as the language session.
+    /// Reject an ordinal mismatch instead of changing process environment or falling back.
+    /// Each graph owns a device weight mirror; a cap of one bounds image-shape residency.
+    pub fn load_on_cuda(
+        path: &str,
+        execution: VisionExecutionConfig,
+        expected_device_id: i32,
+        graph_cache_cap: usize,
+    ) -> Result<Self> {
+        let configured_device = match std::env::var("MAKEPAD_LLAMA_CUDA_DEVICE") {
+            Ok(value) => value
+                .parse::<i32>()
+                .map_err(|error| LlamaError::format(error.to_string()))?,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(error) => return Err(LlamaError::format(error.to_string())),
+        };
+        if expected_device_id < 0 || configured_device != expected_device_id {
+            return Err(LlamaError::format(
+                "vision CUDA ordinal differs from the language session",
+            ));
+        }
+        if graph_cache_cap == 0 {
+            return Err(LlamaError::format(
+                "vision graph cache cap must be positive",
+            ));
+        }
+        let gguf = GgufFile::open(path)?;
+        let config = VisionConfig::from_gguf(&gguf)?;
+        let layout = GgufWeightLayout::from_tensors(gguf.tensors.iter().cloned())?;
+        // The pinned projector's "f16" filename contains BF16 tensors. CUDA's
+        // current graph executor supports F32 and F16, not native BF16 weights.
+        // Expand BF16 exactly into F32, retaining its exponent range and values.
+        let has_bf16 = layout
+            .tensors
+            .iter()
+            .any(|tensor| tensor.tensor_type == TensorType::BF16);
+        let mut weights = if has_bf16 {
+            layout.allocate_and_load_bf16_as_f32(&gguf)?
+        } else {
+            layout.allocate_and_load(&gguf)?
+        };
+        let execution = if has_bf16 {
+            VisionExecutionConfig {
+                use_f16_gemm: false,
+                ..execution
+            }
+        } else {
+            execution
+        };
+        weights.ctx.set_no_alloc(true);
+        let runtime = VisionRuntime::Cuda(Box::new(CudaExecRuntime::new()?));
+        Ok(Self {
+            config,
+            weights,
+            runtime,
+            execution,
+            graphs: BTreeMap::new(),
+            graph_order: VecDeque::new(),
+            graph_cache_cap,
+        })
+    }
+
     fn select_runtime() -> Result<VisionRuntime> {
         let pinned = std::env::var("MAKEPAD_VISION_BACKEND").ok();
         match pinned.as_deref() {
@@ -479,6 +536,23 @@ impl VisionTower {
     }
 
     /// Human-readable device description, for probe/service logs.
+    /// Allocations held by CUDA vision graphs and their shared executor scratch.
+    pub fn cuda_device_bytes(&self) -> usize {
+        let graphs = self
+            .graphs
+            .values()
+            .map(|graph| match &graph.session {
+                VisionSession::Cuda(session) => session.device_bytes(),
+                VisionSession::Metal(_) => 0,
+            })
+            .sum::<usize>();
+        graphs
+            + match &self.runtime {
+                VisionRuntime::Cuda(runtime) => runtime.scratch_bytes(),
+                _ => 0,
+            }
+    }
+
     pub fn device_description(&self) -> String {
         match &self.runtime {
             VisionRuntime::Metal(_) => "metal".to_string(),
@@ -500,12 +574,13 @@ impl VisionTower {
     pub fn encode(&mut self, image: &PreparedImage) -> Result<Vec<f32>> {
         let key = (image.grid_w, image.grid_h);
         if !self.graphs.contains_key(&key) {
-            let graph = self.build_graph(image.grid_w, image.grid_h)?;
+            // Release the old mirror before allocating a replacement, bounding peak VRAM too.
             while self.graph_order.len() >= self.graph_cache_cap {
                 if let Some(old) = self.graph_order.pop_front() {
                     self.graphs.remove(&old);
                 }
             }
+            let graph = self.build_graph(image.grid_w, image.grid_h)?;
             self.graphs.insert(key, graph);
             self.graph_order.push_back(key);
         }
@@ -586,13 +661,7 @@ impl VisionTower {
         let err = LlamaError::format;
 
         let input_patches = ctx
-            .new_named_tensor(
-                "vision.inp_patches",
-                TensorType::F32,
-                2,
-                &[patch_len, n],
-                a,
-            )
+            .new_named_tensor("vision.inp_patches", TensorType::F32, 2, &[patch_len, n], a)
             .map_err(err)?;
         let input_positions = ctx
             .new_named_tensor("vision.inp_positions", TensorType::I32, 1, &[n * 4], a)
@@ -647,7 +716,8 @@ impl VisionTower {
             let pos_seq = ctx.get_rows(pos, input_block_index, a).map_err(err)?;
             cur = ctx.binary_like_a(Op::Add, cur, pos_seq, a).map_err(err)?;
         }
-        ctx.set_tensor_name(cur, "vision.inp_pos_emb").map_err(err)?;
+        ctx.set_tensor_name(cur, "vision.inp_pos_emb")
+            .map_err(err)?;
 
         let scale = 1.0 / (d_head as f32).sqrt();
         let rope_sections = [(d_head / 4) as i32; 4];
@@ -796,7 +866,9 @@ impl VisionTower {
 
         // merger: concat each 2x2 block (4 consecutive tokens) then 2-layer MLP
         let merge = (cfg.n_merge * cfg.n_merge) as i64;
-        cur = ctx.reshape(cur, &[n_embd * merge, n / merge]).map_err(err)?;
+        cur = ctx
+            .reshape(cur, &[n_embd * merge, n / merge])
+            .map_err(err)?;
         cur = ctx.mul_mat(mm0_w, cur, a).map_err(err)?;
         cur = ctx.binary_like_a(Op::Add, cur, mm0_b, a).map_err(err)?;
         cur = ctx.unary(cur, UnaryOp::Gelu, a).map_err(err)?;
@@ -823,8 +895,8 @@ impl VisionTower {
                     .map_err(err)?,
                 )
             }
-            VisionRuntime::Cuda(runtime) => VisionSession::Cuda(Box::new(
-                runtime.create_raw_graph_session_with_options(
+            VisionRuntime::Cuda(runtime) => {
+                VisionSession::Cuda(Box::new(runtime.create_raw_graph_session_with_options(
                     &self.weights.ctx,
                     &graph,
                     &[cur],
@@ -832,8 +904,8 @@ impl VisionTower {
                         use_f16_gemm: self.execution.use_f16_gemm,
                         tiled_roformer: self.execution.tiled_roformer,
                     },
-                )?,
-            )),
+                )?))
+            }
         };
 
         Ok(VisionGraph {
@@ -896,8 +968,7 @@ fn required_string(gguf: &GgufFile, key: &str) -> Result<String> {
 }
 
 fn required_usize(gguf: &GgufFile, key: &str) -> Result<usize> {
-    optional_usize(gguf, key)?
-        .ok_or_else(|| LlamaError::format(format!("missing key '{key}'")))
+    optional_usize(gguf, key)?.ok_or_else(|| LlamaError::format(format!("missing key '{key}'")))
 }
 
 fn optional_usize(gguf: &GgufFile, key: &str) -> Result<Option<usize>> {
@@ -935,9 +1006,15 @@ mod tests {
     #[test]
     fn calc_size_matches_reference_examples() {
         // 512x384 already aligned -> unchanged
-        assert_eq!(calc_size_preserved_ratio(512, 384, 32, 8192, 4194304), (512, 384));
+        assert_eq!(
+            calc_size_preserved_ratio(512, 384, 32, 8192, 4194304),
+            (512, 384)
+        );
         // 500x375 rounds to nearest multiple of 32 (both round up here)
-        assert_eq!(calc_size_preserved_ratio(500, 375, 32, 8192, 4194304), (512, 384));
+        assert_eq!(
+            calc_size_preserved_ratio(500, 375, 32, 8192, 4194304),
+            (512, 384)
+        );
         // huge image scales down under max_pixels
         let (w, h) = calc_size_preserved_ratio(3840, 2160, 32, 8192, 4194304);
         assert!(w * h <= 4194304);
@@ -967,5 +1044,95 @@ mod tests {
         assert_eq!(&pos[n..n + 4], &[0, 1, 0, 1]); // x plane
         assert_eq!(pos[2 * n], pos[0]);
         assert_eq!(pos[3 * n], pos[n]);
+    }
+    fn reference_image_config() -> VisionConfig {
+        VisionConfig {
+            image_size: 384,
+            patch_size: 16,
+            n_embd: 1152,
+            n_ffn: 4304,
+            n_layers: 27,
+            n_heads: 16,
+            proj_dim: 5120,
+            n_merge: 2,
+            eps: 1e-6,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            min_pixels: 8 * 32 * 32,
+            max_pixels: 4096 * 32 * 32,
+        }
+    }
+
+    #[test]
+    fn hand_derived_patch_fixture_verifies_block_order_channel_layout_and_normalization() {
+        // Eight 16-pixel columns by four rows. Each patch has a distinct constant RGB colour.
+        // The source is already aligned and meets the minimum budget, so no interpolation can
+        // obscure the expected patch permutation. These expected indices are a hand-enumerated
+        // sequence of 2x2 spatial blocks, not computed by the production ordering helper.
+        let (width, height) = (128, 64);
+        let mut rgb = vec![0u8; width * height * 3];
+        for y in 0..height {
+            for x in 0..width {
+                let patch = ((y / 16) * 8 + x / 16) as u8;
+                let start = 3 * (y * width + x);
+                rgb[start..start + 3].copy_from_slice(&[patch, patch + 64, patch + 128]);
+            }
+        }
+        let mut config = reference_image_config();
+        config.image_mean = [0.0, 0.5, 1.0];
+        config.image_std = [1.0, 0.5, 0.25];
+        let prepared = preprocess_rgb8(&rgb, width, height, &config).unwrap();
+        assert_eq!(
+            (
+                prepared.width,
+                prepared.height,
+                prepared.grid_w,
+                prepared.grid_h
+            ),
+            (128, 64, 8, 4)
+        );
+        assert_eq!(
+            (
+                prepared.tokens_w(),
+                prepared.tokens_h(),
+                prepared.n_tokens()
+            ),
+            (4, 2, 8)
+        );
+        let patch_ids = [
+            0u8, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 16, 17, 24, 25, 18, 19, 26, 27,
+            20, 21, 28, 29, 22, 23, 30, 31,
+        ];
+        for (row, patch) in patch_ids.into_iter().enumerate() {
+            let expected = [
+                f32::from(patch) / 255.0,
+                (f32::from(patch + 64) / 255.0 - 0.5) / 0.5,
+                (f32::from(patch + 128) / 255.0 - 1.0) / 0.25,
+            ];
+            for (channel, value) in expected.into_iter().enumerate() {
+                let start = row * 768 + channel * 256;
+                assert!(prepared.patches[start..start + 256]
+                    .iter()
+                    .all(|sample| *sample == value));
+            }
+        }
+    }
+
+    #[test]
+    fn hand_derived_resize_fixture_verifies_aspect_preservation_and_centered_padding() {
+        // 100x60 with the 8-token minimum gives a 128x96 aligned canvas. Preserving 5:3
+        // aspect scales to 128x77, leaving 19 black rows: nine above and ten below.
+        // Constant white source pixels make bilinear values exact, independent of its sampling
+        // convention; this fixture isolates the sizing, centering and normalization contract.
+        let prepared =
+            preprocess_rgb8(&vec![255; 100 * 60 * 3], 100, 60, &reference_image_config()).unwrap();
+        assert_eq!((prepared.width, prepared.height), (128, 96));
+        assert_eq!(prepared.n_tokens(), 12);
+        for row in 0..96 {
+            let expected = if (9..86).contains(&row) { 1.0 } else { -1.0 };
+            assert!(prepared.pixels[row * 128 * 3..(row + 1) * 128 * 3]
+                .iter()
+                .all(|sample| *sample == expected));
+        }
     }
 }

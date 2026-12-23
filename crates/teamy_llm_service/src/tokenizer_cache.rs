@@ -84,7 +84,7 @@ impl TokenizerCache {
         }
         entries.remove(&key);
         let _span =
-            tracing::info_span!("llm_tokenizer_load", tokenizer_bytes = stamp.length).entered();
+            tracing::debug_span!("llm_tokenizer_load", tokenizer_bytes = stamp.length).entered();
         let tokenizer = Arc::new(
             Tokenizer::from_file(&key)
                 .map_err(|error| eyre::eyre!("Load cached tokenizer: {error}"))?,

@@ -4,7 +4,6 @@ use makepad_ai_llm::metal_compiled::{
     compile_prepared_graph, execute_compiled_graph, MetalGraphTensorWrite,
 };
 use makepad_ai_llm::TensorType;
-use makepad_ai_metal::{is_available as metal_available, BufferStorageMode, MetalDeviceFeatures, MetalRuntime};
 use makepad_ai_llm::{
     compile_attention_block_metal, compile_attention_decode_metal,
     compile_delta_net_recurrent_decode_metal, compile_hybrid_decode_metal,
@@ -22,6 +21,9 @@ use makepad_ai_llm::{
     qwen35moe_hybrid_decode_spec, qwen35moe_moe_ffn_layout, qwen35moe_recurrent_block_layout,
     GraphBatch, HybridCacheLayout, HybridCacheShape, HybridCacheTypes, LlamaModel,
     LogitsProbeInput, ModelLayerRole,
+};
+use makepad_ai_metal::{
+    is_available as metal_available, BufferStorageMode, MetalDeviceFeatures, MetalRuntime,
 };
 
 fn main() {

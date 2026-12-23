@@ -3,115 +3,69 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::cli::output::OutputFormat;
 use eyre::{Result, WrapErr, ensure, eyre};
 use facet::Facet;
 use figue as args;
 use teamy_cancellation::CancellationToken;
-use teamy_llm_burn_julia::{NativeDevice, NativeJuliaMetadata, NativeJuliaProvider};
-use teamy_llm_core::ModelSelector;
-use teamy_llm_core::finite_choice::{
-    ChoiceContent, FiniteChoiceOption, FiniteChoiceRequest, FiniteChoiceResult,
-    PROBABILITY_TOLERANCE,
-};
-use teamy_llm_julia_common::{
-    EncodedJuliaRequest, EncodingPolicy, JuliaEncoder, julia_capabilities,
-};
-use teamy_llm_onnx_julia::{JuliaOnnxOptions, JuliaOnnxProvider, OnnxAudit, OnnxDevice};
+use teamy_llm_core::finite_choice::{ChoiceContent, FiniteChoiceOption};
+#[cfg(test)]
+use teamy_llm_core::finite_choice::{FiniteChoiceResult, PROBABILITY_TOLERANCE};
+use teamy_llm_core::{GenerateContent, GenerateContentPart};
+#[cfg(test)]
+use teamy_llm_julia_common::EncodingPolicy;
+use teamy_llm_service::TeamyLlmService;
 
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Facet)]
-#[facet(rename_all = "kebab-case", deny_unknown_fields)]
-struct DecideRequest {
-    version: u32,
-    #[facet(default)]
-    model: Option<String>,
-    #[facet(default)]
-    question: Option<String>,
-    input: ChoiceContent,
-    options: Vec<FiniteChoiceOption>,
-}
+use teamy_llm_service::decision::DecisionConfig;
+#[cfg(test)]
+use teamy_llm_service::decision::decode_request;
+pub use teamy_llm_service::decision::{
+    DecideOutput, DecideRequest, DecisionDevice, DecisionProvider,
+};
 
-#[derive(Debug, Facet)]
-#[facet(rename_all = "kebab-case")]
-pub struct DecideOutput {
-    pub version: u32,
-    pub task: String,
-    pub model: String,
-    pub provider: String,
-    pub device: String,
-    pub question: String,
-    pub encoding_policy: EncodingPolicy,
-    pub token_count: usize,
-    pub option_count: usize,
-    pub load_ms: f64,
-    pub inference_ms: Vec<f64>,
-    pub best_option_id: String,
-    pub result: FiniteChoiceResult,
-    pub encoding: Option<EncodedJuliaRequest>,
-    pub onnx_audit: Option<OnnxAudit>,
-    pub native_metadata: Option<NativeJuliaMetadata>,
-    pub profiling_file: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Facet)]
-#[repr(u8)]
-#[facet(rename_all = "kebab-case")]
-pub enum DecisionProvider {
-    Native,
-    Onnx,
-}
-impl DecisionProvider {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Onnx => "onnx",
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Facet)]
-#[repr(u8)]
-#[facet(rename_all = "kebab-case")]
-pub enum DecisionDevice {
-    Cuda,
-    Cpu,
-}
-impl DecisionDevice {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cuda => "cuda",
-            Self::Cpu => "cpu",
-        }
-    }
-}
-
-/// Choose between 2–20 text options using the independently qualified Julia-1 model.
+/// Choose between 2–20 options using Julia or the resident Qwen language model.
 ///
-/// Supply text with --prompt and 2–20 repeated --choice flags. Images are unsupported.
+/// Supply literal text with --prompt and repeated --choice flags. Explicit
+/// --prompt-template and --choice-template values render Liquid; Qwen accepts images.
 /// --request accepts quoted '@file', '-' for stdin, or inline JSON. Omitted
-/// --request reads piped UTF-8 stdin, bounded to 2 MiB. JSON requests produce JSON.
-/// Alternatively, --prompt text and repeated --choice text produce one probability
-/// per line in the supplied order. --prompt - reads UTF-8 stdin; --output-format
-/// json selects the complete structured result. These input modes cannot be mixed.
+/// --request reads piped UTF-8 stdin, bounded to 2 MiB. Default output is a styled
+/// text report, also when redirected (without ANSI). --output-format tsv emits
+/// ordered IDs, choices and full-precision numeric scores; json retains all metadata.
+/// --prompt - reads UTF-8 stdin. These input modes cannot be mixed.
 /// CUDA never silently falls back. Executing GPU kernels cannot be preempted.
 #[derive(Debug, Clone, PartialEq, Eq, Facet)]
 pub struct DecideCli {
+    /// Inspect decision-compatible models without loading weights.
+    #[facet(args::subcommand)]
+    pub command: Option<super::DecideCommand>,
+    #[facet(flatten, default)]
+    pub execution: crate::cli::daemon_args::DaemonArgs,
     /// Request source: '@file', '-', or inline JSON; omitted means piped stdin.
     #[facet(args::named)]
     pub request: Option<String>,
     /// Text to evaluate, or - to read bounded UTF-8 stdin.
     #[facet(args::named)]
     pub prompt: Option<String>,
+    /// Explicit Liquid input template; image tags read client-local encoded PNG/JPEG bytes.
+    #[facet(args::named)]
+    pub prompt_template: Option<String>,
     /// Repeat --choice for each of 2–20 text options, preserving supplied order.
     #[facet(args::named, default)]
     pub choice: Vec<String>,
-    /// Qualified backend: native (default) or onnx.
+    /// Repeat for each ordered Liquid option template. Cannot be mixed with --choice.
+    #[facet(args::named, default)]
+    pub choice_template: Vec<String>,
+    /// Literal name=value variables shared by every explicit template.
+    #[facet(args::named, default)]
+    pub var: Vec<String>,
+    /// Backend: native Julia (default), onnx Julia, or qwen. A Qwen --model infers qwen.
     #[facet(args::named, default = DecisionProvider::Native)]
     pub provider: DecisionProvider,
-    /// julia-1, or a matching model field in the JSON request.
+    /// Decision model name; run `decide model list`. Omitted text decisions use julia-1.
     #[facet(args::named)]
     pub model: Option<String>,
     /// Existing Julia directory; native defaults to its separately recorded location.
@@ -123,7 +77,8 @@ pub struct DecideCli {
     /// Explicit ONNX runtime library path; required for ONNX only.
     #[facet(args::named)]
     pub runtime_library: Option<PathBuf>,
-    /// Override the request question. Default: Which option should be chosen?
+    /// Selection criterion, not input text. Supply input with --prompt or --prompt-template.
+    /// Default: Which option should be chosen?
     #[facet(args::named)]
     pub question: Option<String>,
     /// Repeated inference requests against the same resident provider, 1–1000.
@@ -144,24 +99,100 @@ pub struct DecideCli {
     /// Write an ONNX node trace; output reports the timestamped filename.
     #[facet(args::named)]
     pub profile_prefix: Option<PathBuf>,
+    /// Qwen context capacity for the formatted input and label prediction.
+    #[facet(args::named)]
+    pub context_tokens: Option<u32>,
+    /// Reject a Qwen context request exceeding model or memory capacity.
+    #[facet(args::named, default)]
+    pub strict: bool,
 }
 impl DecideCli {
+    fn elapsed_duration_warn_threshold(&self) -> Option<Duration> {
+        let waits_for_stdin = if self.uses_text_input() {
+            self.prompt_template.is_none() && self.prompt.as_deref() == Some("-")
+        } else {
+            self.request.as_deref().is_none_or(|source| source == "-")
+        };
+        if waits_for_stdin {
+            None
+        } else {
+            Some(
+                Duration::from_secs(30).saturating_add(
+                    Duration::from_secs(10)
+                        .saturating_mul(u32::try_from(self.repeat).unwrap_or(u32::MAX)),
+                ),
+            )
+        }
+    }
+
+    fn validate_model_discovery(&self) -> Result<()> {
+        ensure!(
+            self.execution.endpoint()?.is_none(),
+            "decide model list reports the local registry; omit --daemon"
+        );
+        ensure!(
+            !self.uses_text_input()
+                && self.request.is_none()
+                && self.var.is_empty()
+                && self.provider == DecisionProvider::Native
+                && self.model.is_none()
+                && self.model_dir.is_none()
+                && self.device == DecisionDevice::Cuda
+                && self.runtime_library.is_none()
+                && self.question.is_none()
+                && self.repeat == 1
+                && !self.include_encoding
+                && self.max_tokens == 1024
+                && self.head_tokens == 256
+                && !self.allow_cpu_fallback
+                && self.profile_prefix.is_none()
+                && self.context_tokens.is_none()
+                && !self.strict,
+            "decide model list cannot be combined with decision input or inference options"
+        );
+        Ok(())
+    }
     pub fn uses_text_input(&self) -> bool {
-        self.prompt.is_some() || !self.choice.is_empty()
+        self.prompt.is_some()
+            || self.prompt_template.is_some()
+            || !self.choice.is_empty()
+            || !self.choice_template.is_empty()
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.execution.endpoint()?;
         if self.uses_text_input() {
             ensure!(
                 self.request.is_none(),
                 "--prompt/--choice cannot be combined with --request"
             );
+            ensure!(
+                usize::from(self.prompt.is_some()) + usize::from(self.prompt_template.is_some())
+                    == 1,
+                "Supply input with exactly one --prompt or --prompt-template; --question sets the selection criterion, not the input text"
+            );
+            ensure!(
+                self.choice.is_empty() || self.choice_template.is_empty(),
+                "Choose ordered --choice values or ordered --choice-template values, without mixing them"
+            );
             let prompt = self
                 .prompt
                 .as_deref()
-                .ok_or_else(|| eyre!("--choice requires --prompt text or --prompt -"))?;
-            validate_text_input(prompt, &self.choice)?;
+                .or(self.prompt_template.as_deref())
+                .expect("validated prompt input");
+            let choices = if self.choice.is_empty() {
+                &self.choice_template
+            } else {
+                &self.choice
+            };
+            validate_text_input(prompt, choices)?;
         }
+        ensure!(
+            self.var.is_empty()
+                || self.prompt_template.is_some()
+                || !self.choice_template.is_empty(),
+            "--var requires --prompt-template or --choice-template"
+        );
         ensure!(
             (1..=1000).contains(&self.repeat),
             "--repeat must be in 1..=1000"
@@ -171,7 +202,7 @@ impl DecideCli {
             "ONNX requires an explicit --runtime-library path"
         );
         ensure!(
-            self.provider != DecisionProvider::Native || self.runtime_library.is_none(),
+            self.provider == DecisionProvider::Onnx || self.runtime_library.is_none(),
             "--runtime-library applies only to ONNX"
         );
         ensure!(
@@ -183,357 +214,158 @@ impl DecideCli {
             !self.allow_cpu_fallback || self.device == DecisionDevice::Cuda,
             "--allow-cpu-fallback requires --device cuda"
         );
-        self.encoding_policy().validate()?;
+        self.decision_config(false)?;
         Ok(())
     }
-    fn encoding_policy(&self) -> EncodingPolicy {
-        let mut policy = EncodingPolicy {
+    pub fn decision_config(&self, for_ipc: bool) -> Result<DecisionConfig> {
+        let path = |value: &Option<PathBuf>, field: &str| -> Result<Option<String>> {
+            value
+                .as_deref()
+                .map(|value| {
+                    ensure!(!value.as_os_str().is_empty(), "{field} must not be empty");
+                    let path = if for_ipc {
+                        std::path::absolute(value)
+                            .wrap_err_with(|| format!("cannot resolve {field}"))?
+                    } else {
+                        value.to_path_buf()
+                    };
+                    path.to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| eyre!("{field} must be valid UTF-8"))
+                })
+                .transpose()
+        };
+        let config = DecisionConfig {
+            provider: self.provider,
+            model: self.model.clone(),
+            model_dir: path(&self.model_dir, "model-dir")?,
+            device: self.device,
+            runtime_library: path(&self.runtime_library, "runtime-library")?,
+            question: self.question.clone(),
+            repeat: self.repeat,
+            include_encoding: self.include_encoding,
             max_tokens: self.max_tokens,
             head_tokens: self.head_tokens,
-            ..Default::default()
+            allow_cpu_fallback: self.allow_cpu_fallback,
+            profile_prefix: path(&self.profile_prefix, "profile-prefix")?,
+            context_tokens: self.context_tokens,
+            strict: self.strict,
         };
-        if let Some(question) = &self.question {
-            policy.question.clone_from(question);
-        }
-        policy
-    }
-}
-
-enum Provider {
-    Native(Box<NativeJuliaProvider>),
-    Onnx(Box<JuliaOnnxProvider>),
-}
-impl Provider {
-    fn infer_encoded(
-        &mut self,
-        encoding: &EncodedJuliaRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<f64>> {
-        match self {
-            Self::Native(provider) => {
-                provider.infer_encoded_with_cancellation(encoding, cancellation)
-            }
-            Self::Onnx(provider) => provider.infer_encoded(encoding),
-        }
+        config.validate()?;
+        Ok(config)
     }
 }
 
 impl DecideCli {
     pub fn for_interactive(args: &crate::cli::interactive::InteractiveCli) -> Result<Self> {
-        let options = Self {
-            request: None,
-            prompt: None,
-            choice: Vec::new(),
-            provider: args.decision_provider.ok_or_else(|| {
-                eyre!("interactive decisions require --decision-provider native|onnx")
-            })?,
-            model: Some("julia-1".into()),
-            model_dir: Some(
-                args.decision_model_dir
-                    .clone()
-                    .ok_or_else(|| eyre!("interactive decisions require --decision-model-dir"))?,
-            ),
-            device: args.device,
-            runtime_library: args.runtime_library.clone(),
-            question: None,
-            repeat: 1,
-            include_encoding: false,
-            max_tokens: args.max_tokens,
-            head_tokens: args.head_tokens,
-            allow_cpu_fallback: args.allow_cpu_fallback,
-            profile_prefix: None,
-        };
+        let remote = args.execution.endpoint()?.is_some();
+        let options =
+            Self {
+                command: None,
+                execution: args.execution.clone(),
+                request: None,
+                prompt: None,
+                prompt_template: None,
+                choice: Vec::new(),
+                choice_template: Vec::new(),
+                var: Vec::new(),
+                provider: args
+                    .decision_provider
+                    .or(remote.then_some(DecisionProvider::Native))
+                    .ok_or_else(|| {
+                        eyre!("interactive decisions require --decision-provider native|onnx")
+                    })?,
+                model: if args.decision_provider == Some(DecisionProvider::Qwen) {
+                    args.selection
+                        .model
+                        .clone()
+                        .or_else(|| Some(teamy_llm_burn_qwen35::model::ORCA_QWEN_MODEL_NAME.into()))
+                } else {
+                    Some("julia-1".into())
+                },
+                model_dir: if args.decision_provider == Some(DecisionProvider::Qwen) {
+                    None
+                } else if remote {
+                    args.decision_model_dir.clone()
+                } else {
+                    Some(args.decision_model_dir.clone().ok_or_else(|| {
+                        eyre!("interactive decisions require --decision-model-dir")
+                    })?)
+                },
+                device: args.device,
+                runtime_library: args.runtime_library.clone(),
+                question: None,
+                repeat: 1,
+                include_encoding: false,
+                max_tokens: args.max_tokens,
+                head_tokens: args.head_tokens,
+                allow_cpu_fallback: args.allow_cpu_fallback,
+                profile_prefix: None,
+                context_tokens: if args.decision_provider == Some(DecisionProvider::Qwen) {
+                    args.context_tokens
+                } else {
+                    None
+                },
+                strict: if args.decision_provider == Some(DecisionProvider::Qwen) {
+                    args.strict
+                } else {
+                    false
+                },
+            };
         options.validate()?;
         Ok(options)
     }
 }
 
-/// Persistent decision configuration. Construction validates options without artifact reads.
-/// Providers retain the first evaluation's engine-lifetime cancellation token.
-/// Drop and replace this engine after cancellation; the persistent worker can continue.
-/// Executing GPU kernels cannot be preempted.
+/// Adapter preserving the CLI/interactive worker's direct engine entry point.
 pub struct DecisionEngine {
-    options: DecideCli,
-    model_dir: Option<PathBuf>,
-    encoder: Option<(EncodingPolicy, JuliaEncoder)>,
-    resident: Option<ResidentDecision>,
-}
-struct ResidentDecision {
-    provider: Provider,
-    audit: Option<OnnxAudit>,
-    native_metadata: Option<NativeJuliaMetadata>,
+    engine: Option<teamy_llm_service::decision::DecisionEngine>,
+    service: TeamyLlmService,
+    config: DecisionConfig,
 }
 impl DecisionEngine {
     pub fn new(options: DecideCli) -> Result<Self> {
         options.validate()?;
         Ok(Self {
-            options,
-            model_dir: None,
-            encoder: None,
-            resident: None,
+            engine: None,
+            service: TeamyLlmService::from_default_dirs()
+                .wrap_err(crate::safe_failure::SafeFailure::Configuration)?,
+            config: options.decision_config(false)?,
         })
     }
-    /// Decode and validate the same bounded versioned request as `decide`, then infer.
-    /// No output stream is touched. Encoder and numerical provider remain resident.
-    #[tracing::instrument(level = "info", skip_all)]
     pub fn evaluate_json(
         &mut self,
         bytes: &[u8],
         cancellation: CancellationToken,
     ) -> Result<DecideOutput> {
-        let wire = decode_request(bytes)?;
-        let model = self
-            .options
-            .model
-            .clone()
-            .or(wire.model)
-            .ok_or_else(|| eyre!("specify --model julia-1 or model in the request"))?;
-        ensure!(
-            ["julia-1", "SupersonicLabs/Julia-1"].contains(&model.as_str()),
-            "decide supports Julia-1; requested model {model}"
-        );
-        let mut policy = self.options.encoding_policy();
-        if let Some(question) = self.options.question.clone().or(wire.question) {
-            policy.question = question;
+        if teamy_llm_service::decision::is_qwen_request(&self.config, bytes)? {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(self.service.decide_json(
+                    self.config.clone(),
+                    String::from_utf8(bytes.to_vec()).wrap_err("request must be UTF-8 JSON")?,
+                    cancellation,
+                ))
+                .map_err(Into::into);
         }
-        policy.validate()?;
-        let request = FiniteChoiceRequest {
-            selector: ModelSelector {
-                model: Some(model.clone()),
-                model_dir: self
-                    .options
-                    .model_dir
-                    .as_ref()
-                    .map(|path| path.display().to_string()),
-            },
-            input: wire.input,
-            options: wire.options,
-        };
-        // Capability checks still precede tokenizer and numerical artifact reads.
-        let validated = request.validate_for(&julia_capabilities())?;
-        cancellation.bail_if_cancelled()?;
-        if self.model_dir.is_none() {
-            self.model_dir = Some(super::model_dir::resolve(
-                self.options.model_dir.as_deref(),
-                self.options.provider,
+        if self.engine.is_none() {
+            self.engine = Some(teamy_llm_service::decision::DecisionEngine::new(
+                self.config.clone(),
             )?);
         }
-        let mut initial_load_ms = None;
-        if self.resident.is_none()
-            && self.encoder.is_none()
-            && self.options.provider == DecisionProvider::Native
-        {
-            let started = Instant::now();
-            let _span = tracing::info_span!(
-                "julia_load",
-                provider = "native",
-                device = self.options.device.as_str()
-            )
-            .entered();
-            // Capability/policy checks precede startup. Tokenizer parsing overlaps
-            // bounded numerical loading; encoding must succeed before inference.
-            let provider = NativeJuliaProvider::load(
-                self.model_dir.as_deref().expect("resolved Julia directory"),
-                if self.options.device == DecisionDevice::Cuda {
-                    NativeDevice::Cuda
-                } else {
-                    NativeDevice::Cpu
-                },
-                policy.clone(),
-                cancellation.clone(),
-            )?;
-            self.encoder = Some((policy.clone(), provider.encoder().clone()));
-            self.resident = Some(ResidentDecision {
-                native_metadata: Some(provider.metadata().clone()),
-                provider: Provider::Native(Box::new(provider)),
-                audit: None,
-            });
-            initial_load_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        if self
-            .encoder
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != &policy)
-        {
-            self.encoder = Some((
-                policy.clone(),
-                JuliaEncoder::load(
-                    self.model_dir.as_deref().expect("resolved Julia directory"),
-                    policy.clone(),
-                )?,
-            ));
-        }
-        let encoding = self
-            .encoder
-            .as_ref()
-            .expect("encoder loaded")
-            .1
-            .encode(&validated)?;
-        cancellation.bail_if_cancelled()?;
-        let load_started = Instant::now();
-        let load_ms = if let Some(initial) = initial_load_ms {
-            initial
-        } else if self.resident.is_none() {
-            self.resident = Some(self.load_provider(policy.clone(), cancellation.clone())?);
-            load_started.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
-        let mut inference_ms = Vec::with_capacity(self.options.repeat);
-        let mut last = None;
-        for repetition in 0..self.options.repeat {
-            cancellation.bail_if_cancelled()?;
-            let _span = tracing::info_span!("julia_decide", repetition).entered();
-            let started = Instant::now();
-            // Retain the timing contract: encode + completed inference + result validation.
-            let encoded = self
-                .encoder
-                .as_ref()
-                .expect("encoder loaded")
-                .1
-                .encode(&validated)?;
-            let logits = self
-                .resident
-                .as_mut()
-                .expect("provider loaded")
-                .provider
-                .infer_encoded(&encoded, &cancellation);
-            let logits = match logits {
-                Ok(values) => values,
-                Err(error) => {
-                    self.resident = None;
-                    return Err(error);
-                }
-            };
-            let result = FiniteChoiceResult::from_logits(&validated, logits)?;
-            // Preserve finite_choice's final contract guard as well as constructing
-            // scores from exact input IDs and max-shifted softmax probabilities.
-            result.validate(&validated)?;
-            cancellation.bail_if_cancelled()?;
-            inference_ms.push(started.elapsed().as_secs_f64() * 1000.0);
-            last = Some(result);
-        }
-        let result = last.ok_or_else(|| eyre!("no inference result"))?;
-        let resident = self.resident.as_mut().expect("provider loaded");
-        let profiling_file = match &mut resident.provider {
-            Provider::Onnx(provider) if self.options.profile_prefix.is_some() => {
-                Some(provider.finish_profiling()?.display().to_string())
-            }
-            _ => None,
-        };
-        let output = DecideOutput {
-            version: 1,
-            task: "finite-choice".into(),
-            model,
-            provider: self.options.provider.as_str().into(),
-            device: self.options.device.as_str().into(),
-            question: policy.question.clone(),
-            encoding_policy: policy,
-            token_count: encoding.token_count(),
-            option_count: encoding.option_count(),
-            load_ms,
-            inference_ms,
-            best_option_id: result
-                .best_option()
-                .ok_or_else(|| eyre!("empty result"))?
-                .option_id
-                .clone(),
-            result,
-            encoding: self.options.include_encoding.then_some(encoding),
-            onnx_audit: resident.audit.clone(),
-            native_metadata: resident.native_metadata.clone(),
-            profiling_file,
-        };
-        // An explicit profile finalizes a session. Subsequent evaluations start a new trace.
-        if self.options.profile_prefix.is_some() {
-            self.resident = None;
-        }
-        Ok(output)
+        self.engine
+            .as_mut()
+            .expect("resident Julia engine")
+            .evaluate_json(bytes, cancellation)
     }
-    fn load_provider(
-        &self,
-        policy: EncodingPolicy,
-        cancellation: CancellationToken,
-    ) -> Result<ResidentDecision> {
-        let _span = tracing::info_span!(
-            "julia_load",
-            provider = self.options.provider.as_str(),
-            device = self.options.device.as_str()
-        )
-        .entered();
-        if self.options.provider == DecisionProvider::Native {
-            let device = if self.options.device == DecisionDevice::Cuda {
-                NativeDevice::Cuda
-            } else {
-                NativeDevice::Cpu
-            };
-            let provider = NativeJuliaProvider::load_with_encoder(
-                self.model_dir.as_deref().expect("resolved Julia directory"),
-                device,
-                self.encoder.as_ref().expect("encoder loaded").1.clone(),
-                cancellation,
-            )?;
-            let metadata = provider.metadata().clone();
-            Ok(ResidentDecision {
-                provider: Provider::Native(Box::new(provider)),
-                audit: None,
-                native_metadata: Some(metadata),
-            })
-        } else {
-            let provider = JuliaOnnxProvider::load(
-                JuliaOnnxOptions {
-                    model_dir: self.model_dir.clone().expect("resolved Julia directory"),
-                    runtime_library: self
-                        .options
-                        .runtime_library
-                        .clone()
-                        .expect("validated ONNX runtime path"),
-                    device: if self.options.device == DecisionDevice::Cuda {
-                        OnnxDevice::Cuda { device_id: 0 }
-                    } else {
-                        OnnxDevice::Cpu
-                    },
-                    encoding: policy,
-                    allow_cpu_fallback: self.options.allow_cpu_fallback,
-                    tf32: false,
-                    intra_threads: 1,
-                    profile_prefix: self.options.profile_prefix.clone(),
-                    runtime_sha256: None,
-                    graph_sha256: None,
-                    weights_sha256: None,
-                },
-                cancellation,
-            )?;
-            let audit = provider.audit().clone();
-            Ok(ResidentDecision {
-                provider: Provider::Onnx(Box::new(provider)),
-                audit: Some(audit),
-                native_metadata: None,
-            })
-        }
-    }
-}
-
-fn decode_request(bytes: &[u8]) -> Result<DecideRequest> {
-    ensure!(
-        bytes.len() <= MAX_REQUEST_BYTES,
-        "request exceeds 2 MiB limit"
-    );
-    let text = std::str::from_utf8(bytes).wrap_err("request must be UTF-8 JSON")?;
-    let request: DecideRequest = facet_json::from_str(text).wrap_err("invalid decide request")?;
-    ensure!(
-        request.version == 1,
-        "unsupported decide request version {}; expected 1",
-        request.version
-    );
-    Ok(request)
 }
 
 fn read_bounded(mut reader: impl Read, cancellation: &CancellationToken) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     let mut buffer = [0_u8; 8192];
     loop {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let count = reader.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -574,7 +406,7 @@ fn read_request(source: Option<String>, cancellation: &CancellationToken) -> Res
         let _ = sender.send(read_bounded(io::stdin().lock(), &token));
     });
     loop {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -623,9 +455,123 @@ fn text_request(
                 content: ChoiceContent::text(choice.clone()),
             })
             .collect(),
+        input_content: None,
+        option_contents: Vec::new(),
     })
 }
 
+async fn command_request(
+    options: &mut DecideCli,
+    cancellation: &CancellationToken,
+) -> Result<DecideRequest> {
+    let base_dir = std::env::current_dir().wrap_err("cannot resolve invocation directory")?;
+    let input = if let Some(source) = options.prompt_template.take() {
+        let rendered = crate::cli::prompt::template_input::render(
+            Some(source),
+            None,
+            &options.var,
+            cancellation,
+        )
+        .await?;
+        crate::cli::prompt::template_input::acquire(rendered, &base_dir, cancellation).await?
+    } else {
+        let source = options.prompt.take().expect("validated input source");
+        let text = if source == "-" {
+            String::from_utf8(read_request(Some(source), cancellation)?)
+                .wrap_err("stdin prompt must be UTF-8")?
+        } else {
+            source
+        };
+        GenerateContent {
+            version: 1,
+            parts: vec![GenerateContentPart::Text { text }],
+        }
+    };
+    let mut contents = Vec::new();
+    if !options.choice_template.is_empty() {
+        for source in &options.choice_template {
+            let rendered = crate::cli::prompt::template_input::render(
+                Some(source.clone()),
+                None,
+                &options.var,
+                cancellation,
+            )
+            .await?;
+            contents.push(
+                crate::cli::prompt::template_input::acquire(rendered, &base_dir, cancellation)
+                    .await?,
+            );
+        }
+    } else {
+        contents.extend(options.choice.iter().map(|text| GenerateContent {
+            version: 1,
+            parts: vec![GenerateContentPart::Text { text: text.clone() }],
+        }));
+    }
+    let text = |content: &GenerateContent| {
+        content
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                GenerateContentPart::Text { text } => Some(text.as_str()),
+                GenerateContentPart::Image { .. } => None,
+            })
+            .collect::<String>()
+    };
+    let qwen = options.provider == DecisionProvider::Qwen
+        || options
+            .model
+            .as_deref()
+            .map(teamy_llm_service::decision::DecisionModel::resolve)
+            .transpose()?
+            == Some(teamy_llm_service::decision::DecisionModel::Qwen);
+    let has_images =
+        input.contains_images() || contents.iter().any(GenerateContent::contains_images);
+    ensure!(
+        qwen || !has_images,
+        "{}",
+        teamy_llm_service::decision::DecisionModel::image_alternatives()
+    );
+    let placeholder = |content: &GenerateContent| {
+        let value = text(content);
+        if value.is_empty() && content.contains_images() {
+            "[image content]".into()
+        } else {
+            value
+        }
+    };
+    let model = options.model.clone().or_else(|| {
+        Some(if qwen {
+            teamy_llm_burn_qwen35::model::ORCA_QWEN_MODEL_NAME.into()
+        } else {
+            "julia-1".into()
+        })
+    });
+    let choices = contents.iter().map(&placeholder).collect::<Vec<_>>();
+    let mut request = text_request(
+        placeholder(&input),
+        &choices,
+        model,
+        options.question.clone(),
+    )?;
+    if has_images {
+        request.input_content = Some(input);
+        request.option_contents = contents
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, content)| teamy_llm_service::decision::DecisionOptionContent {
+                    option_id: format!("choice-{}", index + 1),
+                    content,
+                },
+            )
+            .collect();
+    }
+    options.var.clear();
+    Ok(request)
+}
+
+#[cfg(test)]
 fn write_probabilities(
     writer: &mut (impl Write + ?Sized),
     result: &FiniteChoiceResult,
@@ -672,56 +618,283 @@ pub fn run(
     mut options: DecideCli,
     output_format: Option<OutputFormat>,
     cancellation: CancellationToken,
-) -> Result<()> {
+) -> Result<crate::cli::cli_output::CliOutput> {
+    if let Some(command) = options.command.take() {
+        options.validate_model_discovery()?;
+        return command.invoke(&TeamyLlmService::from_default_dirs()?, output_format);
+    }
+    // Waiting on a producer is unbounded; finite inference scales with repeat count.
+    let elapsed_duration_warn_threshold = options.elapsed_duration_warn_threshold();
     let text_mode = options.uses_text_input();
-    let output_format = output_format.unwrap_or(if text_mode {
-        OutputFormat::Text
-    } else {
-        OutputFormat::Json
-    });
+    let output_format = output_format.unwrap_or(OutputFormat::Text);
     ensure!(
-        output_format == OutputFormat::Json || (text_mode && output_format == OutputFormat::Text),
-        "decide supports JSON, or text probabilities with --prompt/--choice"
+        output_format != OutputFormat::Csv,
+        "decide supports text, JSON or TSV; CSV is not supported"
     );
-    options.validate()?;
+    options
+        .validate()
+        .wrap_err(crate::safe_failure::SafeFailure::InvalidInput)?;
     let bytes = if text_mode {
-        let source = options.prompt.take().expect("validated text prompt");
-        let prompt = if source == "-" {
-            String::from_utf8(read_request(Some(source), &cancellation)?)
-                .wrap_err("stdin prompt must be valid UTF-8")?
-        } else {
-            source
-        };
-        let request = text_request(
-            prompt,
-            &options.choice,
-            options.model.clone(),
-            options.question.clone(),
-        )?;
+        let request = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(command_request(&mut options, &cancellation))?;
         // Once translated, both transports follow exactly the same validated
         // numerical engine and capability checks.
         let bytes = facet_json::to_string(&request)?.into_bytes();
         options.choice.clear();
+        options.choice_template.clear();
         bytes
     } else {
         read_request(options.request.take(), &cancellation)?
     };
-    let mut engine = DecisionEngine::new(options)?;
-    let output = engine.evaluate_json(&bytes, cancellation.clone())?;
-    cancellation.bail_if_cancelled()?;
+    let presentation = if output_format == OutputFormat::Json {
+        None
+    } else {
+        Some(super::presentation::Presentation::from_request(
+            &teamy_llm_service::decision::decode_request(&bytes)?,
+        ))
+    };
+    let output = if let Some(address) = options.execution.endpoint()? {
+        let config = options.decision_config(true)?;
+        let request_json = String::from_utf8(bytes).wrap_err("request must be UTF-8 JSON")?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .wrap_err("cannot create decision IPC runtime")?
+            .block_on(crate::cli::daemon_client::decide_remote(
+                &address,
+                config,
+                request_json,
+                cancellation.clone(),
+                &mut crate::remote_logging::replay,
+            ))?
+    } else {
+        let mut engine = DecisionEngine::new(options)?;
+        engine.evaluate_json(&bytes, cancellation.clone())?
+    };
+    crate::bail_if_cancelled(&cancellation)?;
     let mut stdout = io::stdout().lock();
     match output_format {
-        OutputFormat::Text => write_probabilities(&mut stdout, &output.result, output.option_count),
+        OutputFormat::Text => presentation.expect("text context").write_text(
+            &mut stdout,
+            &output,
+            io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        ),
+        OutputFormat::Tsv => presentation
+            .expect("tabular context")
+            .write_tsv(&mut stdout, &output),
         OutputFormat::Json => write_json(&mut stdout, &output),
         OutputFormat::Csv => unreachable!("validated output format"),
-    }
+    }?;
+    Ok(crate::cli::cli_output::CliOutput::none(
+        elapsed_duration_warn_threshold,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teamy_llm_core::finite_choice::FiniteChoiceScore;
+    use teamy_llm_core::ModelSelector;
+    use teamy_llm_core::finite_choice::{FiniteChoiceRequest, FiniteChoiceScore};
+    use teamy_llm_julia_common::julia_capabilities;
     const VALID: &str = r#"{"version":1,"model":"julia-1","input":{"text":"Sort a note","visuals":[]},"options":[{"id":"writing","content":{"text":"Writing programs","visuals":[]}},{"id":"playing","content":{"text":"Playing games","visuals":[]}}]}"#;
+
+    #[test]
+    fn decision_discovery_rejects_inference_options_without_reading_a_registry() {
+        let options = parse_decide(&["decide", "model", "list"]);
+        assert!(options.command.is_some());
+        options.validate_model_discovery().unwrap();
+        for flags in [
+            vec!["--model", "qwen"],
+            vec!["--provider", "qwen"],
+            vec!["--model-dir", "missing"],
+            vec!["--question", "criterion"],
+        ] {
+            let mut arguments = vec!["decide", "model", "list"];
+            arguments.extend(flags);
+            let options = parse_decide(&arguments);
+            assert!(
+                run(options, None, CancellationToken::new())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inference options")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_selection_preserves_direct_input_and_rejects_unknown_models_before_io() {
+        let mut options = parse_decide(&[
+            "decide",
+            "--prompt",
+            "What language?",
+            "--choice",
+            "Rust",
+            "--choice",
+            "Python",
+            "--question",
+            "Choose a language",
+        ]);
+        options.validate().unwrap();
+        let request = command_request(&mut options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(request.model.as_deref(), Some("julia-1"));
+        assert_eq!(request.input.text.as_deref(), Some("What language?"));
+        assert_eq!(request.question.as_deref(), Some("Choose a language"));
+        let mut options = parse_decide(&[
+            "decide",
+            "--prompt",
+            "What language?",
+            "--choice",
+            "Rust",
+            "--choice",
+            "Python",
+            "--model",
+            teamy_llm_service::decision::DecisionModel::Qwen.name(),
+        ]);
+        options.validate().unwrap();
+        let request = command_request(&mut options, &CancellationToken::new())
+            .await
+            .unwrap();
+        let config = options.decision_config(false).unwrap();
+        let bytes = facet_json::to_string(&request).unwrap();
+        assert!(teamy_llm_service::decision::is_qwen_request(&config, bytes.as_bytes()).unwrap());
+        for name in ["qwen", "qwopus-3.5-9b-coder-q4-k-m"] {
+            let options = parse_decide(&[
+                "decide",
+                "--model",
+                name,
+                "--prompt-template",
+                "{% image \"missing.png\" %}",
+                "--choice",
+                "a",
+                "--choice",
+                "b",
+            ]);
+            let error = run(options, None, CancellationToken::new()).unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<crate::safe_failure::SafeFailure>()
+                    .is_some()
+            );
+            // Preserve reviewed terminal context and detailed internal causes separately.
+            assert!(!crate::entrypoint::default_failure_message(&error).contains(name));
+            let causes = error
+                .chain()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(causes.contains(name));
+            assert!(causes.contains("decide model list"));
+            assert!(!causes.contains("cannot open"));
+        }
+        let question_only = parse_decide(&[
+            "decide",
+            "--question",
+            "What language?",
+            "--choice",
+            "Rust",
+            "--choice",
+            "Python",
+        ]);
+        let error = question_only.validate().unwrap_err().to_string();
+        assert!(error.contains("--prompt"));
+        assert!(error.contains("--question sets the selection criterion"));
+    }
+
+    #[tokio::test]
+    async fn templates_are_explicit_and_variables_remain_literal() {
+        let mut options = parse_decide(&[
+            "decide",
+            "--provider",
+            "qwen",
+            "--prompt-template",
+            "{{ literal }}",
+            "--choice-template",
+            "{{ option }}",
+            "--choice-template",
+            "second",
+            "--var",
+            "literal={% image \"missing.png\" %}",
+            "--var",
+            "option=first",
+        ]);
+        options.validate().unwrap();
+        let request = command_request(&mut options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            request.input.text.as_deref(),
+            Some("{% image \"missing.png\" %}")
+        );
+        assert!(request.input_content.is_none());
+        assert_eq!(request.options[0].content.text.as_deref(), Some("first"));
+        assert_eq!(request.options[1].id, "choice-2");
+        let mut options = parse_decide(&[
+            "decide",
+            "--prompt",
+            "{{ literal }}",
+            "--choice",
+            "{% image \"missing.png\" %}",
+            "--choice",
+            "second",
+        ]);
+        let request = command_request(&mut options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(request.input.text.as_deref(), Some("{{ literal }}"));
+        assert_eq!(
+            request.options[0].content.text.as_deref(),
+            Some("{% image \"missing.png\" %}")
+        );
+    }
+
+    #[test]
+    fn qwen_selection_and_template_modes_are_validated_without_loading() {
+        let named = parse_decide(&[
+            "decide",
+            "--model",
+            teamy_llm_burn_qwen35::model::ORCA_QWEN_MODEL_NAME,
+            "--prompt",
+            "source",
+            "--choice",
+            "first",
+            "--choice",
+            "second",
+            "--context-tokens",
+            "8192",
+            "--strict",
+        ]);
+        assert!(named.validate().is_ok());
+        for arguments in [
+            vec!["decide", "--provider", "qwen", "--device", "cpu"],
+            vec!["decide", "--provider", "qwen", "--model-dir", "model"],
+            vec![
+                "decide",
+                "--prompt",
+                "source",
+                "--prompt-template",
+                "source",
+                "--choice",
+                "first",
+                "--choice",
+                "second",
+            ],
+            vec![
+                "decide",
+                "--prompt",
+                "source",
+                "--choice",
+                "first",
+                "--choice-template",
+                "second",
+            ],
+        ] {
+            assert!(parse_decide(&arguments).validate().is_err());
+        }
+    }
 
     fn parse_decide(arguments: &[&str]) -> DecideCli {
         let cli = crate::cli::parse(arguments.iter().copied())
@@ -741,7 +914,7 @@ mod tests {
             provider: "native".into(),
             device: "cuda".into(),
             question: EncodingPolicy::default().question,
-            encoding_policy: EncodingPolicy::default(),
+            encoding_policy: Some(EncodingPolicy::default()),
             token_count: 1,
             option_count: 2,
             load_ms: 0.0,
@@ -765,6 +938,7 @@ mod tests {
             onnx_audit: None,
             native_metadata: None,
             profiling_file: None,
+            qwen_encoding: None,
         }
     }
 
@@ -902,7 +1076,9 @@ mod tests {
 
     #[test]
     fn structured_decision_json_retains_ids_order_and_metadata() {
-        let output = synthetic_output();
+        let mut output = synthetic_output();
+        output.result.scores[0].probability = 0.123_456_789_012_345_6;
+        output.result.scores[1].probability = 1.0 - output.result.scores[0].probability;
         let mut bytes = Vec::new();
         write_json(&mut bytes, &output).unwrap();
         assert!(bytes.ends_with(b"\n"));
@@ -1007,15 +1183,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("version"));
-        assert!(engine.resident.is_none());
-        assert!(engine.encoder.is_none());
+        assert!(
+            engine
+                .engine
+                .as_ref()
+                .is_none_or(|engine| !engine.has_loaded_artifacts())
+        );
         let invalid_ids = VALID.replace("\"playing\"", "\"writing\"");
         assert!(
             engine
                 .evaluate_json(invalid_ids.as_bytes(), CancellationToken::default())
                 .is_err()
         );
-        assert!(engine.encoder.is_none());
+        assert!(
+            engine
+                .engine
+                .as_ref()
+                .is_none_or(|engine| !engine.has_loaded_artifacts())
+        );
     }
     #[test]
     fn provider_selection_and_no_positional_shortcut_are_enforced() {
@@ -1042,5 +1227,83 @@ mod tests {
             ])
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod elapsed_budget_tests {
+    use super::*;
+    fn options(arguments: &[&str]) -> DecideCli {
+        match crate::cli::parse(arguments.iter().copied())
+            .into_result()
+            .unwrap()
+            .value
+            .command
+        {
+            crate::cli::Command::Decide(options) => options,
+            _ => panic!("expected decide"),
+        }
+    }
+    #[test]
+    fn explicit_and_implicit_request_stdin_are_exempt() {
+        for arguments in [
+            vec!["decide"],
+            vec!["decide", "--request", "-"],
+            vec!["decide", "--prompt", "-", "--choice", "a", "--choice", "b"],
+        ] {
+            assert_eq!(options(&arguments).elapsed_duration_warn_threshold(), None);
+        }
+    }
+    #[test]
+    fn finite_and_literal_dash_inputs_keep_workload_budgets() {
+        for arguments in [
+            vec!["decide", "--request", "{}"],
+            vec!["decide", "--request", "@input.json"],
+            vec![
+                "decide",
+                "--prompt",
+                "literal -",
+                "--choice",
+                "-",
+                "--choice",
+                "b",
+            ],
+            vec![
+                "decide",
+                "--prompt-template",
+                "-",
+                "--choice",
+                "a",
+                "--choice",
+                "b",
+            ],
+        ] {
+            assert_eq!(
+                options(&arguments).elapsed_duration_warn_threshold(),
+                Some(Duration::from_secs(40))
+            );
+        }
+        assert_eq!(
+            options(&["decide", "--request", "{}", "--repeat", "3"])
+                .elapsed_duration_warn_threshold(),
+            Some(Duration::from_secs(60))
+        );
+    }
+    #[tokio::test]
+    async fn dash_in_inline_template_is_literal_input_without_stdin_acquisition() {
+        let mut options = options(&[
+            "decide",
+            "--prompt-template",
+            "-",
+            "--choice",
+            "a",
+            "--choice",
+            "b",
+        ]);
+        options.validate().unwrap();
+        let request = command_request(&mut options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(request.input.text.as_deref(), Some("-"));
     }
 }

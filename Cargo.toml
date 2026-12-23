@@ -10,6 +10,7 @@ members = [
     "crates/teamy_llm_burn_qwen35",
     "crates/teamy_llm_service",
     "crates/teamy_llm_cli",
+    "crates/teamy_llm_prompt",
     "vendor/makepad-ai-loader",
     "vendor/makepad-ai-llm",
     "vendor/makepad-ai-cuda",
@@ -29,15 +30,25 @@ teamy_llm_onnx_julia = { path = "crates/teamy_llm_onnx_julia" }
 teamy_llm_makepad_gguf = { path = "crates/teamy_llm_makepad_gguf" }
 teamy_llm_burn_qwen35 = { path = "crates/teamy_llm_burn_qwen35" }
 teamy_llm_service = { path = "crates/teamy_llm_service" }
+teamy_llm_prompt = { path = "crates/teamy_llm_prompt" }
 
 arbitrary = { version = "1.4.1", features = ["derive"] }
+base64 = "0.22.1"
 burn = { version = "0.21.0", default-features = false, features = ["cuda", "ndarray", "std", "store", "record-item-custom-serde"] }
 burn-store = "0.21.0"
+cloud_terrastodon_ctmp = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp" }
+cloud_terrastodon_ctmp_vox = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp_vox" }
+cloud_terrastodon_registry = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/registry" }
 color-eyre = "0.6.5"
 directories-next = "2"
 eyre = "0.6.12"
 half = "2.7.1"
 humantime = "2.2.0"
+humansize = "2.1.3"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+liquid = "=0.26.11"
+liquid-core = "=0.26.11"
+liquid-lib = "=0.26.11"
 memmap2 = "0.9.9"
 libloading = "=0.9.0"
 makepad-ai-llm = { path = "vendor/makepad-ai-llm" }
@@ -45,7 +56,7 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 reqwest = { version = "0.12.23", default-features = false, features = ["blocking", "rustls-tls", "stream"] }
 safetensors = "0.7.0"
 sha2 = "=0.10.9"
-teamy-cancellation = { git = "https://github.com/TeamDman/teamy-cancellation.git", tag = "v0.3.1", default-features = false }
+teamy-cancellation = { version = "=0.8.5", features = ["async", "deferral", "facet", "arbitrary", "io"] }
 tempfile = "3.20.0"
 tokio = { version = "1.49.0", features = ["full"] }
 tokenizers = { version = "0.22.0", default-features = false, features = ["onig"] }
@@ -55,13 +66,12 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
 tracy-client = { version = "0.18.4", default-features = false, features = ["enable", "system-tracing", "context-switch-tracing", "sampling", "code-transfer", "callstack-inlines", "only-localhost"] }
 tracing-tracy = { version = "0.11", default-features = false, features = ["enable", "system-tracing", "context-switch-tracing", "sampling", "code-transfer", "callstack-inlines", "only-localhost"] }
 
-facet = { git = "https://github.com/TeamDman/facet.git", rev = "d0c3140ec6683f80249d50d74fa073911e0dfeb9", package = "facet", features = ["reflect"] }
-facet-json = { git = "https://github.com/TeamDman/facet.git", rev = "d0c3140ec6683f80249d50d74fa073911e0dfeb9", package = "facet-json" }
-facet-csv = { git = "https://github.com/TeamDman/facet.git", rev = "d0c3140ec6683f80249d50d74fa073911e0dfeb9", package = "facet-csv" }
-facet-pretty = { git = "https://github.com/TeamDman/facet.git", rev = "d0c3140ec6683f80249d50d74fa073911e0dfeb9", package = "facet-pretty", default-features = false }
-figue = { git = "https://github.com/TeamDman/facet.git", rev = "d0c3140ec6683f80249d50d74fa073911e0dfeb9", package = "figue", features = ["arbitrary"] }
-vox = { git = "https://github.com/TeamDman/facet.git", rev = "d0c3140ec6683f80249d50d74fa073911e0dfeb9", package = "vox" }
-ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
+facet = { package = "teamy-facet", version = "=0.50.0-rc.11", features = ["reflect"] }
+facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.13" }
+facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.13" }
+facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.9", default-features = false }
+figue = { package = "teamy-figue", version = "=6.0.0-rc.10", features = ["arbitrary"] }
+vox = { package = "teamy-vox", git = "https://github.com/TeamDman/vox.git", rev = "db3d7b4e4f76658eda22221a72d9fbf22fa9cce5" }
 crossterm = { version = "=0.29.0", features = ["event-stream"] }
 futures-util = "=0.3.32"
 

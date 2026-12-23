@@ -131,6 +131,7 @@ fn run_prompt_inner(
         &rendered.prompt,
         &BurnTextGenerationOptions {
             max_new_tokens: request.max_new_tokens,
+            strict: false,
             generation_timeout: request.generation_timeout,
             cancellation_token: None,
         },
@@ -227,6 +228,7 @@ mod tests {
             &token_ids,
             &BurnTextGenerationOptions {
                 max_new_tokens: 1,
+                strict: false,
                 generation_timeout: Some(Duration::from_secs(30)),
                 cancellation_token: None,
             },

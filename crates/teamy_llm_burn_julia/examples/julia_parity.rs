@@ -120,7 +120,14 @@ fn main() -> eyre::Result<()> {
     )?;
     let mut cases = Vec::new();
     for case in &document.cases {
-        cancellation.bail_if_cancelled()?;
+        if cancellation.is_cancelled() {
+            eyre::bail!(
+                "{}",
+                cancellation
+                    .cancellation_reason()
+                    .unwrap_or_else(|| String::from("Operation cancelled"))
+            );
+        }
         ensure!(
             case.question_type == "choice",
             "This fixture runner expects choice cases"

@@ -59,7 +59,10 @@ fn main() {
 
     for iteration in 0..repeat {
         let started = Instant::now();
-        let loaded = match plan.full_weights.allocate_and_load_with_extra(&model.gguf, 0) {
+        let loaded = match plan
+            .full_weights
+            .allocate_and_load_with_extra(&model.gguf, 0)
+        {
             Ok(loaded) => loaded,
             Err(err) => {
                 eprintln!("llama-load-time: load: {}", err);
@@ -77,7 +80,11 @@ fn main() {
         if checksum {
             let started = Instant::now();
             let sum = fnv1a(loaded.ctx.mem_buffer());
-            print!("  checksum {:016x} ({:.2} s)", sum, started.elapsed().as_secs_f64());
+            print!(
+                "  checksum {:016x} ({:.2} s)",
+                sum,
+                started.elapsed().as_secs_f64()
+            );
         }
         println!();
         let started = Instant::now();

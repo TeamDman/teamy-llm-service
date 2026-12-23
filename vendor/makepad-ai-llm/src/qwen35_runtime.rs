@@ -13,9 +13,9 @@ use crate::runtime::{
     AttentionBlockSpec, AttentionDecodeSpec, AttentionKvCacheSpec, AttentionQueryLayout,
     AttentionRopeSpec, DeltaNetRecurrentBlockSpec, DeltaNetRecurrentDecodeSpec,
     DeltaNetRecurrentStateSpec, DenseGatedFfnSpec, DenseLayerFfnSpec, HybridCacheShape,
-    HybridCacheSpec, HybridCacheTemplate, HybridCacheTypes, HybridDecodeSpec, HybridHiddenCarrySpec,
-    HybridLayerFfnSpec, HybridLayerSpec, HybridMtpPrologueSpec, LogitsProbeSpec, ProbeInputKind,
-    RmsNormSpec,
+    HybridCacheSpec, HybridCacheTemplate, HybridCacheTypes, HybridDecodeSpec,
+    HybridHiddenCarrySpec, HybridLayerFfnSpec, HybridLayerSpec, HybridMtpPrologueSpec,
+    LogitsProbeSpec, ProbeInputKind, RmsNormSpec,
 };
 use crate::weights::GgufWeightLayout;
 
@@ -717,7 +717,11 @@ fn qwen35_inventory(tensors: &Qwen35Tensors) -> ModelTensorInventory {
         insert_tensor(&mut globals, "nextn_hnorm", &mtp.hnorm);
         insert_tensor(&mut globals, "nextn_eh_proj", &mtp.eh_proj);
         insert_optional_tensor(&mut globals, "nextn_eh_proj.scale", &mtp.eh_proj_scale);
-        insert_optional_tensor(&mut globals, "nextn_shared_head_norm", &mtp.shared_head_norm);
+        insert_optional_tensor(
+            &mut globals,
+            "nextn_shared_head_norm",
+            &mtp.shared_head_norm,
+        );
         insert_optional_tensor(&mut globals, "nextn_shared_head", &mtp.shared_head);
         insert_optional_tensor(&mut globals, "nextn_embed_tokens", &mtp.embed_tokens);
     }

@@ -16,7 +16,12 @@ default = []
 tracy = ["dep:tracing-tracy", "teamy_llm_service/tracy"]
 
 [dependencies]
+base64.workspace = true
+cloud_terrastodon_ctmp.workspace = true
+cloud_terrastodon_ctmp_vox.workspace = true
+cloud_terrastodon_registry.workspace = true
 color-eyre.workspace = true
+directories-next.workspace = true
 eyre.workspace = true
 humantime.workspace = true
 facet.workspace = true
@@ -27,6 +32,7 @@ facet-json.workspace = true
 teamy_llm_burn_julia.workspace = true
 teamy_llm_burn_qwen35.workspace = true
 teamy_llm_core.workspace = true
+teamy_llm_prompt.workspace = true
 teamy_llm_julia_common.workspace = true
 teamy_llm_onnx_julia.workspace = true
 teamy_llm_service = { workspace = true, features = ["vox"] }
@@ -36,7 +42,7 @@ tracing-error.workspace = true
 tracing-subscriber.workspace = true
 tracing-tracy = { workspace = true, optional = true }
 tokio.workspace = true
-ratatui.workspace = true
+unicode-width = "=0.2.2"
 crossterm.workspace = true
 futures-util.workspace = true
 vox.workspace = true

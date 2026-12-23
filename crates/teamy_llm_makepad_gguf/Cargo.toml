@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 eyre.workspace = true
 facet.workspace = true
+humansize.workspace = true
 makepad-ai-llm.workspace = true
 sha2.workspace = true
 teamy-cancellation.workspace = true

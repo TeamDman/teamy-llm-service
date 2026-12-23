@@ -29,11 +29,17 @@ use crate::runtime::{
 };
 use crate::weights::LoadedGgufWeights;
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), makepad_llama_cuda_kernels))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    makepad_llama_cuda_kernels
+))]
 #[path = "real.rs"]
 mod imp;
 
-#[cfg(not(all(any(target_os = "linux", target_os = "windows"), makepad_llama_cuda_kernels)))]
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows"),
+    makepad_llama_cuda_kernels
+)))]
 #[path = "stub.rs"]
 mod imp;
 
@@ -157,6 +163,22 @@ impl CudaExecRuntime {
 
     pub fn features(&self) -> CudaDeviceFeatures {
         self.imp.features()
+    }
+
+    /// Replace the mutable cache/activation allocation while retaining the resident weights.
+    /// All compiled graphs borrowing this arena must be dropped before calling this method.
+    pub fn replace_mutable_arena(&self, arena: &mut CudaContextArena, ctx: &Context) -> Result<()> {
+        self.imp.replace_mutable_arena(&mut arena.imp, ctx)
+    }
+
+    pub fn live_features(&self) -> Result<CudaDeviceFeatures> {
+        self.imp.live_features()
+    }
+    pub fn scratch_bytes(&self) -> usize {
+        self.imp.scratch_bytes()
+    }
+    pub fn arena_bytes(&self, arena: &CudaContextArena) -> (usize, usize) {
+        self.imp.arena_bytes(&arena.imp)
     }
 
     pub fn device_description(&self) -> String {
@@ -319,11 +341,16 @@ impl CudaExecRuntime {
         writes: &[(crate::TensorId, Vec<u8>)],
         wanted: &[crate::TensorId],
     ) -> Result<std::collections::BTreeMap<crate::TensorId, Vec<u8>>> {
-        self.imp.execute_raw_graph(ctx, graph, pinned, writes, wanted)
+        self.imp
+            .execute_raw_graph(ctx, graph, pinned, writes, wanted)
     }
 }
 
 impl CompiledHybridDecodeCuda {
+    pub fn omit_intermediate_outputs(&mut self) -> Result<()> {
+        self.imp.omit_intermediate_outputs()
+    }
+
     pub fn decode(&self) -> &HybridDecodeGraph {
         self.imp.decode()
     }
@@ -350,8 +377,7 @@ impl CompiledHybridDecodeCuda {
         layout: &HybridDecodeBatchLayout,
         skip_logits_readback: bool,
     ) -> Result<HybridDecodeRun> {
-        self.imp
-            .execute(input, layout, false, skip_logits_readback)
+        self.imp.execute(input, layout, false, skip_logits_readback)
     }
 }
 
@@ -455,7 +481,12 @@ mod scratch_epoch_tests {
 
         /// `execute_with_graph` with the epoch check: a stale capture is
         /// dropped and re-captured against the current pointer.
-        fn execute(&mut self, scratch: &mut FakeScratch, reserve: usize, check_epoch: bool) -> usize {
+        fn execute(
+            &mut self,
+            scratch: &mut FakeScratch,
+            reserve: usize,
+            check_epoch: bool,
+        ) -> usize {
             let live = scratch.ensure(reserve);
             if check_epoch {
                 if self.captured_ptr.is_some() && scratch.epoch.is_stale(self.captured_at) {
@@ -488,7 +519,10 @@ mod scratch_epoch_tests {
         shape_b.execute(&mut scratch, RESERVE * 2, false);
         let a_replay = shape_a.execute(&mut scratch, RESERVE, false);
 
-        assert_eq!(a_replay, a_first, "the unguarded replay reuses the old pointer");
+        assert_eq!(
+            a_replay, a_first,
+            "the unguarded replay reuses the old pointer"
+        );
         assert_ne!(
             a_replay, scratch.ptr,
             "...which is no longer the live scratch: that is the use-after-free"
@@ -506,7 +540,10 @@ mod scratch_epoch_tests {
         shape_b.execute(&mut scratch, RESERVE * 2, true);
         let a_replay = shape_a.execute(&mut scratch, RESERVE, true);
 
-        assert_eq!(a_replay, scratch.ptr, "shape A must re-capture against the live scratch");
+        assert_eq!(
+            a_replay, scratch.ptr,
+            "shape A must re-capture against the live scratch"
+        );
         assert_eq!(shape_a.captured_at, scratch.epoch);
 
         // And a steady state with no growth must NOT re-capture: the check is
@@ -514,7 +551,10 @@ mod scratch_epoch_tests {
         let settled = scratch.epoch;
         for _ in 0..4 {
             assert_eq!(shape_a.execute(&mut scratch, RESERVE, true), scratch.ptr);
-            assert_eq!(shape_b.execute(&mut scratch, RESERVE * 2, true), scratch.ptr);
+            assert_eq!(
+                shape_b.execute(&mut scratch, RESERVE * 2, true),
+                scratch.ptr
+            );
             assert_eq!(scratch.epoch, settled, "a settled scratch must not move");
         }
     }

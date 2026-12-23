@@ -51,8 +51,12 @@ fn read_ppm(path: &str) -> Result<(Vec<u8>, usize, usize), String> {
     if fields[0] != "P6" || fields[3] != "255" {
         return Err(format!("{path}: not binary P6/255 ppm"));
     }
-    let w: usize = fields[1].parse().map_err(|_| format!("{path}: bad width"))?;
-    let h: usize = fields[2].parse().map_err(|_| format!("{path}: bad height"))?;
+    let w: usize = fields[1]
+        .parse()
+        .map_err(|_| format!("{path}: bad width"))?;
+    let h: usize = fields[2]
+        .parse()
+        .map_err(|_| format!("{path}: bad height"))?;
     let need = w * h * 3;
     if data.len() < pos + need {
         return Err(format!("{path}: short pixel payload"));
@@ -128,7 +132,11 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    for (name, v) in [("--jobs", &args.jobs), ("--prompt-file", &args.prompt_file), ("--out", &args.out)] {
+    for (name, v) in [
+        ("--jobs", &args.jobs),
+        ("--prompt-file", &args.prompt_file),
+        ("--out", &args.out),
+    ] {
         if v.is_empty() {
             eprintln!("{name} is required");
             std::process::exit(2);
@@ -155,7 +163,11 @@ fn main() {
             eprintln!("skipping malformed job line: {line}");
             continue;
         };
-        jobs.push((id.to_string(), path.to_string(), cols.next().unwrap_or("").to_string()));
+        jobs.push((
+            id.to_string(),
+            path.to_string(),
+            cols.next().unwrap_or("").to_string(),
+        ));
         if jobs.len() >= args.limit {
             break;
         }
@@ -189,7 +201,10 @@ fn main() {
         eprintln!("no readable images");
         std::process::exit(1);
     }
-    eprintln!("sheet grid gives {max_patches} patches ({} tokens)", max_patches / 4);
+    eprintln!(
+        "sheet grid gives {max_patches} patches ({} tokens)",
+        max_patches / 4
+    );
 
     let t_load = Instant::now();
     let mut tower = VisionTower::load(&args.mmproj).expect("vision tower");
@@ -201,7 +216,10 @@ fn main() {
         },
     )
     .expect("load llama session");
-    eprintln!("loaded model + tower in {:.2}s", t_load.elapsed().as_secs_f64());
+    eprintln!(
+        "loaded model + tower in {:.2}s",
+        t_load.elapsed().as_secs_f64()
+    );
 
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args.out).expect("create out"));
     let prefix = "<|im_start|>user\n<|vision_start|>";
@@ -233,7 +251,9 @@ fn main() {
             )
         };
         let result = (|| -> Result<String, String> {
-            let embeddings = tower.encode(prepared).map_err(|e| format!("encode: {e:?}"))?;
+            let embeddings = tower
+                .encode(prepared)
+                .map_err(|e| format!("encode: {e:?}"))?;
             // One asset must never see another's context: clear KV + recurrent
             // state between images. This is state-clear only, not a reload.
             session.reset().map_err(|e| format!("reset: {e:?}"))?;
@@ -241,7 +261,9 @@ fn main() {
                 .vocab()
                 .tokenize(prefix, false, true)
                 .map_err(|e| format!("tokenize prefix: {e:?}"))?;
-            session.append_tokens(&prefix_ids).map_err(|e| format!("prefill prefix: {e:?}"))?;
+            session
+                .append_tokens(&prefix_ids)
+                .map_err(|e| format!("prefill prefix: {e:?}"))?;
             session
                 .append_image_embeddings(&embeddings, prepared.tokens_w(), prepared.tokens_h())
                 .map_err(|e| format!("prefill image: {e:?}"))?;
@@ -249,14 +271,17 @@ fn main() {
                 .vocab()
                 .tokenize(&suffix, false, true)
                 .map_err(|e| format!("tokenize suffix: {e:?}"))?;
-            session.append_tokens(&suffix_ids).map_err(|e| format!("prefill suffix: {e:?}"))?;
+            session
+                .append_tokens(&suffix_ids)
+                .map_err(|e| format!("prefill suffix: {e:?}"))?;
 
             let mut text = String::new();
             let mut decoder = session.vocab().text_decoder();
             let mut generated = 0usize;
             while generated < args.max_new_tokens {
-                let Some(token) =
-                    session.next_greedy_token().map_err(|e| format!("generate: {e:?}"))?
+                let Some(token) = session
+                    .next_greedy_token()
+                    .map_err(|e| format!("generate: {e:?}"))?
                 else {
                     break;
                 };

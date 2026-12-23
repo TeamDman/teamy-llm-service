@@ -77,7 +77,10 @@ impl Context {
     /// Logical offsets below this are weight bytes and must never be
     /// written.
     pub fn ro_split(&self) -> usize {
-        self.ro_region.as_ref().map(|region| region.len()).unwrap_or(0)
+        self.ro_region
+            .as_ref()
+            .map(|region| region.len())
+            .unwrap_or(0)
     }
 
     pub fn ro_region(&self) -> Option<&Arc<MappedRegion>> {
@@ -366,7 +369,10 @@ impl Context {
                     offset, end, ro_split
                 ));
             }
-            let region = self.ro_region.as_ref().expect("ro_split > 0 implies region");
+            let region = self
+                .ro_region
+                .as_ref()
+                .expect("ro_split > 0 implies region");
             return region.as_slice().get(offset..end).ok_or_else(|| {
                 format!(
                     "data range [{}..{}) is out of read-only region bounds",

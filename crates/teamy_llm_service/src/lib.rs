@@ -1,7 +1,11 @@
+pub use teamy_llm_makepad_gguf::{
+    DEFAULT_CONTEXT_TOKENS, DEFAULT_PREFILL_TOKENS, validate_context_tokens,
+};
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant};
 
 use teamy_cancellation::CancellationToken;
 use teamy_llm_burn_qwen35::burn_backend::{BurnLlmSupportState, inspect_burn_runtime_support};
@@ -11,7 +15,8 @@ use teamy_llm_burn_qwen35::burn_text::{
     generate_with_cached_burn_text_runtime_to_sink,
     inspect_top_tokens_with_cached_burn_text_runtime, is_generation_cancelled_error,
     is_generation_timeout_error, load_cached_burn_text_cuda_runtime,
-    score_continuation_with_cached_burn_text_runtime, verify_required_cuda_runtime,
+    score_continuation_with_cached_burn_text_runtime, validate_burn_generation_request,
+    verify_required_cuda_runtime,
 };
 use teamy_llm_burn_qwen35::model::{
     DEFAULT_LLM_MODEL_NAME, LlmModelArtifacts, LlmModelPreparationState,
@@ -27,14 +32,34 @@ use teamy_llm_core::{
     ServiceError, ServiceErrorKind, ServiceHealth, ThinkingMode,
 };
 pub use teamy_llm_makepad_gguf::ORCA_MODEL_NAME;
-use teamy_llm_makepad_gguf::{GgufGenerationOptions, GgufLoadOptions, GgufPreflight, GgufRuntime};
+use teamy_llm_makepad_gguf::{
+    GgufGenerationOptions, GgufLoadOptions, GgufPreflight, GgufPromptPart, GgufRuntime,
+};
 
+mod backend_model_info;
+mod conversation;
 mod cpu_preflight;
+pub mod decision;
 mod model_defaults;
 mod qwen_chat;
+pub mod request_logs;
+pub mod runtime_status;
+mod token_count;
 mod tokenizer_cache;
+mod vision_input;
+mod vision_projector;
 
+pub use backend_model_info::BackendModelInfo;
 pub use model_defaults::ModelDefaultInfo;
+pub use token_count::TokenCountResult;
+
+/// Live resident allocations; inspecting memory never loads a model.
+#[derive(Clone, Debug, facet::Facet)]
+pub struct ResidentMemoryReport {
+    pub version: u32,
+    pub model: Option<String>,
+    pub gguf: Option<teamy_llm_makepad_gguf::GgufMemoryReport>,
+}
 
 pub trait GenerateEventSink {
     fn send(&mut self, event: GenerateEvent) -> Result<(), ServiceError>;
@@ -118,14 +143,125 @@ pub struct TeamyLlmService {
     cached_burn_runtimes: Arc<Mutex<HashMap<PathBuf, Arc<CachedBurnTextCudaRuntime>>>>,
     cached_gguf_runtimes: Arc<Mutex<HashMap<PathBuf, Arc<GgufRuntime>>>>,
     cached_tokenizers: tokenizer_cache::TokenizerCache,
-    // A 24 GB device cannot retain both the legacy FP16 and 27B Q4 models at once.
-    // Serialize service GPU work, and release the other backend when selection changes.
-    gpu_queue: Arc<Mutex<()>>,
+    // Shared Qwen calls hold read leases. Backend replacement and legacy numerical
+    // owners hold a write lease so weights cannot be replaced under active lanes.
+    gpu_queue: Arc<RwLock<()>>,
+    scheduling: Arc<Mutex<SchedulingConfig>>,
     generation_queues: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    decision_actor: decision::DecisionActor,
+}
+
+#[derive(Clone, Copy)]
+struct SchedulingConfig {
+    max_concurrent: u32,
+    batch_wait: Duration,
+    vram_reserve_bytes: u64,
+    prefill_tokens: usize,
+}
+
+impl Default for SchedulingConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 1,
+            batch_wait: Duration::ZERO,
+            vram_reserve_bytes: 1 << 30,
+            prefill_tokens: DEFAULT_PREFILL_TOKENS,
+        }
+    }
+}
+
+struct GgufLease<'a> {
+    runtime: Arc<GgufRuntime>,
+    loaded: bool,
+    _access: RwLockReadGuard<'a, ()>,
 }
 
 impl TeamyLlmService {
+    /// Bound each prefill scheduling quantum. Larger chunks change kernel shapes and rounding.
+    pub fn configure_prefill(&self, tokens: usize) -> Result<(), ServiceError> {
+        if !(1..=256).contains(&tokens) {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "prefill tokens must be between 1 and 256 for the current kernel layout",
+            ));
+        }
+        let _exclusive = self.lock_gpu_queue(None)?;
+        if !self
+            .cached_gguf_runtimes
+            .lock()
+            .map_err(map_poison)?
+            .is_empty()
+        {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "configure prefill before loading a resident model",
+            ));
+        }
+        self.scheduling.lock().map_err(map_poison)?.prefill_tokens = tokens;
+        Ok(())
+    }
+
+    /// Keep explicit GPU headroom for other desktop applications and allocator uncertainty.
+    pub fn configure_vram_reserve(&self, bytes: u64) -> Result<(), ServiceError> {
+        let _exclusive = self.lock_gpu_queue(None)?;
+        if !self
+            .cached_gguf_runtimes
+            .lock()
+            .map_err(map_poison)?
+            .is_empty()
+        {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "configure the VRAM reserve before loading a resident model",
+            ));
+        }
+        self.scheduling
+            .lock()
+            .map_err(map_poison)?
+            .vram_reserve_bytes = bytes;
+        Ok(())
+    }
+    pub async fn memory_report(&self) -> Result<ResidentMemoryReport, ServiceError> {
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _access = service.gpu_queue.try_read().map_err(|_| {
+                ServiceError::new(
+                    ServiceErrorKind::BackendUnavailable,
+                    "Memory inspection unavailable while an exclusive numerical owner is busy",
+                )
+            })?;
+            let runtime = service
+                .cached_gguf_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .values()
+                .next()
+                .cloned();
+            match runtime {
+                Some(runtime) => Ok(ResidentMemoryReport {
+                    version: 1,
+                    model: Some(ORCA_MODEL_NAME.into()),
+                    gguf: Some(runtime.memory_report().map_err(map_internal_error)?),
+                }),
+                None => Ok(ResidentMemoryReport {
+                    version: 1,
+                    model: None,
+                    gguf: None,
+                }),
+            }
+        })
+        .await
+        .map_err(|error| {
+            ServiceError::new(
+                ServiceErrorKind::Internal,
+                format!("memory report worker failed: {error}"),
+            )
+        })?
+    }
+
     pub fn new(app_home: AppHome, cache_home: CacheHome) -> Self {
+        let gpu_queue = Arc::new(RwLock::new(()));
+        let decision_actor = decision::DecisionActor::new(app_home.clone(), gpu_queue.clone());
         Self {
             app_home,
             cache_home,
@@ -133,7 +269,9 @@ impl TeamyLlmService {
             cached_burn_runtimes: Arc::new(Mutex::new(HashMap::new())),
             cached_gguf_runtimes: Arc::new(Mutex::new(HashMap::new())),
             cached_tokenizers: tokenizer_cache::TokenizerCache::default(),
-            gpu_queue: Arc::new(Mutex::new(())),
+            gpu_queue,
+            scheduling: Arc::new(Mutex::new(SchedulingConfig::default())),
+            decision_actor,
             generation_queues: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -142,6 +280,150 @@ impl TeamyLlmService {
         let app_home = AppHome::resolve().map_err(map_internal_error)?;
         let cache_home = CacheHome::resolve().map_err(map_internal_error)?;
         Ok(Self::new(app_home, cache_home))
+    }
+
+    /// Configure the numerical owner before prewarming or accepting clients.
+    pub fn configure_scheduling(
+        &self,
+        max_concurrent: usize,
+        batch_wait_ms: u64,
+    ) -> Result<(), ServiceError> {
+        let max_concurrent = u32::try_from(max_concurrent).map_err(|_| {
+            ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "concurrency exceeds the backend's u32 slot representation",
+            )
+        })?;
+        if max_concurrent == 0 {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "concurrency must be positive",
+            ));
+        }
+        let _access = self.lock_gpu_queue(None)?;
+        if !self
+            .cached_gguf_runtimes
+            .lock()
+            .map_err(map_poison)?
+            .is_empty()
+        {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "configure scheduling before loading resident models",
+            ));
+        }
+        let mut scheduling = self.scheduling.lock().map_err(map_poison)?;
+        scheduling.max_concurrent = max_concurrent;
+        scheduling.batch_wait = Duration::from_millis(batch_wait_ms);
+        Ok(())
+    }
+
+    /// Dispatch finite choices without constructing a second copy of Qwen weights.
+    pub async fn decide_json(
+        &self,
+        config: decision::DecisionConfig,
+        request: String,
+        cancellation: CancellationToken,
+    ) -> Result<decision::DecideOutput, ServiceError> {
+        if !decision::is_qwen_request(&config, request.as_bytes())
+            .map_err(map_invalid_request_error)?
+        {
+            return self
+                .decision_actor
+                .evaluate_json(config, request, cancellation)
+                .await;
+        }
+        let service = self.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                span.in_scope(|| service.decide_qwen(config, request, cancellation))
+            })
+        })
+        .await
+        .map_err(|error| {
+            ServiceError::new(
+                ServiceErrorKind::Internal,
+                format!("Qwen decision worker failed: {error}"),
+            )
+        })?
+    }
+
+    #[tracing::instrument(level = "debug", name = "llm_qwen_decide", skip_all)]
+    fn decide_qwen(
+        &self,
+        config: decision::DecisionConfig,
+        request: String,
+        cancellation: CancellationToken,
+    ) -> Result<decision::DecideOutput, ServiceError> {
+        check_cancelled(Some(&cancellation))?;
+        let prepared = decision::prepare_qwen_request(&config, request.as_bytes())
+            .map_err(map_invalid_request_error)?;
+        let model_dir = self.resolve_model_dir(&ModelSelector::managed(&prepared.model))?;
+        let artifacts = self.inspect_artifacts(&model_dir)?;
+        let input = vision_input::decode_content(&prepared.content, Some(&cancellation))?;
+        let parts = qwen_chat::render_orca_qwen_parts(None, input, ThinkingMode::Direct)?;
+        let projector = prepared
+            .content
+            .contains_images()
+            .then(|| vision_projector::options(&artifacts.root))
+            .transpose()?;
+        let resident = self.acquire_gguf_runtime(
+            &artifacts,
+            config.context_tokens,
+            config.strict,
+            Some(&cancellation),
+        )?;
+        if let Some(projector) = projector {
+            resident
+                .runtime
+                .configure_projector(projector)
+                .map_err(map_generation_error)?;
+        }
+        let load_ms = if resident.loaded {
+            resident.runtime.audit().load_ms
+        } else {
+            0.0
+        };
+        let mut timings = Vec::with_capacity(config.repeat);
+        let mut final_report = None;
+        for _ in 0..config.repeat {
+            check_cancelled(Some(&cancellation))?;
+            let started = Instant::now();
+            let report = resident
+                .runtime
+                .score_parts(
+                    &parts,
+                    &prepared.labels,
+                    GgufGenerationOptions {
+                        max_new_tokens: None,
+                        strict: config.strict,
+                        context_tokens: config.context_tokens,
+                        cancellation: Some(cancellation.clone()),
+                        ..Default::default()
+                    },
+                )
+                .map_err(map_generation_error)?;
+            timings.push(started.elapsed().as_secs_f64() * 1000.0);
+            final_report = Some(report);
+        }
+        let report = final_report.ok_or_else(|| {
+            ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "decision repeat must be positive",
+            )
+        })?;
+        prepared
+            .finish(
+                report.label_logits.into_iter().map(f64::from).collect(),
+                report.label_token_ids,
+                report.prompt_token_count,
+                report.image_token_count,
+                load_ms,
+                timings,
+            )
+            .map_err(map_generation_error)
     }
 
     #[must_use]
@@ -170,9 +452,45 @@ impl TeamyLlmService {
         model_defaults::set_default_model(&self.app_home, &self.cache_home, model)
     }
 
+    /// Observe this process's selected generation cache without loading weights.
+    pub fn generation_residency(
+        &self,
+        selector: &ModelSelector,
+    ) -> Result<(String, String, bool), ServiceError> {
+        let root = self.resolve_model_dir(selector)?;
+        let artifacts = self.inspect_artifacts(&root)?;
+        let native = artifacts.metadata.model_name == ORCA_MODEL_NAME;
+        let resident = if native {
+            self.cached_gguf_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .contains_key(&root)
+        } else {
+            self.cached_burn_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .contains_key(&root)
+        };
+        Ok((
+            artifacts.metadata.model_name.clone(),
+            if native {
+                "makepad-gguf-cuda"
+            } else {
+                "burn-qwen35"
+            }
+            .into(),
+            resident,
+        ))
+    }
+
     pub fn inspect_model(&self, selector: ModelSelector) -> Result<ModelReport, ServiceError> {
         let model_dir = self.resolve_model_dir(&selector)?;
-        let artifacts = self.inspect_artifacts(&model_dir)?;
+        let mut artifacts = self.inspect_artifacts(&model_dir)?;
+        // One prepared-capability value drives both structured output and its
+        // human-readable details, even when on-disk metadata predates preparation.
+        if artifacts.metadata.model_name == ORCA_MODEL_NAME {
+            artifacts.metadata.supports_vision = vision_projector::options(&artifacts.root).is_ok();
+        }
         let burn_support = inspect_burn_runtime_support(&artifacts).map_err(map_internal_error)?;
         Ok(ModelReport {
             model_root: artifacts.root.display().to_string(),
@@ -278,15 +596,16 @@ impl TeamyLlmService {
         self.generate_with_cancellation(request, None, sink)
     }
 
-    #[tracing::instrument(level = "info", name = "llm_generate", skip_all)]
+    #[tracing::instrument(level = "debug", name = "llm_generate", skip_all)]
     pub fn generate_with_cancellation(
         &self,
-        request: GenerateRequest,
+        mut request: GenerateRequest,
         cancellation_token: Option<CancellationToken>,
         sink: &mut impl GenerateEventSink,
     ) -> Result<GenerateResult, ServiceError> {
         check_cancelled(cancellation_token.as_ref())?;
-        if request.max_new_tokens == 0 || request.timeout_ms == Some(0) {
+        conversation::validate(&request)?;
+        if request.max_new_tokens == Some(0) || request.timeout_ms == Some(0) {
             return Err(ServiceError::new(
                 ServiceErrorKind::InvalidRequest,
                 "Generation token limit and timeout must be greater than zero",
@@ -296,13 +615,51 @@ impl TeamyLlmService {
             teamy_llm_makepad_gguf::validate_context_tokens(context)
                 .map_err(map_invalid_request_error)?;
         }
-        let _gpu_guard = self.lock_gpu_queue(cancellation_token.as_ref())?;
-        check_cancelled(cancellation_token.as_ref())?;
+        let image_parts = if let Some(content) = request.user_content.take() {
+            content
+                .validate()
+                .map_err(|message| ServiceError::new(ServiceErrorKind::InvalidRequest, message))?;
+            if !request.user_prompt.is_empty() {
+                return Err(ServiceError::new(
+                    ServiceErrorKind::InvalidRequest,
+                    "user-prompt and user-content are mutually exclusive",
+                ));
+            }
+            if content.contains_images() {
+                Some(vision_input::decode_content(
+                    &content,
+                    cancellation_token.as_ref(),
+                )?)
+            } else {
+                request.user_prompt = content
+                    .parts
+                    .into_iter()
+                    .map(|part| match part {
+                        teamy_llm_core::GenerateContentPart::Text { text } => text,
+                        _ => unreachable!("Text-only content"),
+                    })
+                    .collect();
+                None
+            }
+        } else {
+            None
+        };
+        if request.user_prompt.is_empty() && image_parts.is_none() {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "Prompt is empty",
+            ));
+        }
         let model_dir = self.resolve_model_dir(&request.selector)?;
         check_cancelled(cancellation_token.as_ref())?;
+        let artifacts = self.inspect_artifacts(&model_dir)?;
+        if artifacts.metadata.model_name == ORCA_MODEL_NAME {
+            return self.generate_gguf(request, cancellation_token, &artifacts, image_parts, sink);
+        }
+        let _gpu_guard = self.lock_gpu_queue(cancellation_token.as_ref())?;
         let queue = self.queue_for_model(&model_dir)?;
         let _queue_guard = {
-            let _span = tracing::info_span!("llm_wait_model_queue").entered();
+            let _span = tracing::debug_span!("llm_wait_model_queue").entered();
             queue.lock().map_err(|_| {
                 ServiceError::new(
                     ServiceErrorKind::Internal,
@@ -312,29 +669,20 @@ impl TeamyLlmService {
         };
 
         check_cancelled(cancellation_token.as_ref())?;
-        let (artifacts, gguf_preflight) = self.inspect_generation_artifacts(
-            &model_dir,
-            request.context_tokens,
-            cancellation_token.as_ref(),
-        )?;
-        check_cancelled(cancellation_token.as_ref())?;
-        if artifacts.metadata.model_name == ORCA_MODEL_NAME {
-            return self.generate_gguf(
-                request,
-                cancellation_token,
-                &artifacts,
-                gguf_preflight,
-                sink,
-            );
+        if image_parts.is_some() {
+            return Err(ServiceError::new(
+                ServiceErrorKind::InvalidRequest,
+                "This provider accepts text only; image templates require the Orca GGUF model",
+            ));
         }
-        if request.context_tokens.is_some() {
+        if request.context_tokens.is_some() && request.conversation.is_none() {
             return Err(ServiceError::new(
                 ServiceErrorKind::InvalidRequest,
                 "--context-tokens is supported by the Orca GGUF provider; legacy Burn context is unchanged",
             ));
         }
         {
-            let _span = tracing::info_span!("llm_cuda_preflight").entered();
+            let _span = tracing::debug_span!("llm_cuda_preflight").entered();
             verify_required_cuda_runtime().map_err(map_generation_error)?;
         }
         let burn_support = inspect_burn_runtime_support(&artifacts).map_err(map_internal_error)?;
@@ -351,8 +699,14 @@ impl TeamyLlmService {
         sink.send(GenerateEvent::Started {
             model_dir: artifacts.root.display().to_string(),
         })?;
-        let rendered = render_qwen_single_turn_prompt(
+        let mut rendered = render_qwen_single_turn_prompt(
             request.system_prompt.as_deref(),
+            &request.user_prompt,
+            request.thinking_mode,
+        );
+        rendered.prompt = conversation::insert_history(
+            rendered.prompt,
+            request.conversation.as_ref(),
             &request.user_prompt,
             request.thinking_mode,
         );
@@ -360,15 +714,24 @@ impl TeamyLlmService {
             prompt: rendered.prompt.clone(),
         })?;
         let token_ids = {
-            let _span = tracing::info_span!("llm_tokenize").entered();
+            let _span = tracing::debug_span!("llm_tokenize").entered();
             self.tokenize_prompt(&artifacts.tokenizer_path, &rendered.prompt)?
         };
+        let bounded_completion = conversation::completion_limit(&request, token_ids.len())?;
         tracing::debug!(prompt_tokens = token_ids.len(), "prompt tokenized");
+        validate_burn_generation_request(
+            &artifacts,
+            token_ids.len(),
+            bounded_completion,
+            request.strict || request.conversation.is_some(),
+        )
+        .map_err(map_invalid_request_error)?;
         check_cancelled(cancellation_token.as_ref())?;
         let cached_runtime = self.cached_burn_runtime(&artifacts)?;
         check_cancelled(cancellation_token.as_ref())?;
         let options = BurnTextGenerationOptions {
-            max_new_tokens: request.max_new_tokens,
+            max_new_tokens: bounded_completion.unwrap_or(usize::MAX),
+            strict: request.strict || request.conversation.is_some(),
             generation_timeout: request.timeout_ms.map(Duration::from_millis),
             cancellation_token,
         };
@@ -612,11 +975,11 @@ impl TeamyLlmService {
     fn lock_gpu_queue(
         &self,
         cancellation: Option<&CancellationToken>,
-    ) -> Result<std::sync::MutexGuard<'_, ()>, ServiceError> {
-        let _span = tracing::info_span!("llm_wait_gpu_queue").entered();
+    ) -> Result<std::sync::RwLockWriteGuard<'_, ()>, ServiceError> {
+        let _span = tracing::debug_span!("llm_wait_gpu_queue").entered();
         loop {
             check_cancelled(cancellation)?;
-            match self.gpu_queue.try_lock() {
+            match self.gpu_queue.try_write() {
                 Ok(guard) => return Ok(guard),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     std::thread::sleep(Duration::from_millis(20))
@@ -631,28 +994,156 @@ impl TeamyLlmService {
         }
     }
 
+    fn read_gpu_access(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<RwLockReadGuard<'_, ()>, ServiceError> {
+        let _span = tracing::debug_span!("llm_wait_shared_gpu_access").entered();
+        loop {
+            check_cancelled(cancellation)?;
+            match self.gpu_queue.try_read() {
+                Ok(access) => return Ok(access),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => return Err(map_poison(error)),
+            }
+        }
+    }
+
+    /// Cache initialization is exclusive; each submitted job holds a shared lease
+    /// until completion so another backend cannot evict active numerical state.
+    fn acquire_gguf_runtime(
+        &self,
+        artifacts: &LlmModelArtifacts,
+        context: Option<u32>,
+        strict: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<GgufLease<'_>, ServiceError> {
+        let mut loaded = false;
+        loop {
+            let access = self.read_gpu_access(cancellation)?;
+            let runtime = self
+                .cached_gguf_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .get(&artifacts.root)
+                .cloned();
+            if let Some(runtime) = runtime {
+                tracing::debug!(loaded, "using shared resident Qwen weights");
+                return Ok(GgufLease {
+                    runtime,
+                    loaded,
+                    _access: access,
+                });
+            }
+            drop(access);
+            let _exclusive = self.lock_gpu_queue(cancellation)?;
+            if self
+                .cached_gguf_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .contains_key(&artifacts.root)
+            {
+                continue;
+            }
+            self.cached_burn_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .clear();
+            self.cached_gguf_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .clear();
+            let (_, prepared) =
+                self.inspect_generation_artifacts(&artifacts.root, context, strict, cancellation)?;
+            let prepared = prepared.ok_or_else(|| {
+                ServiceError::new(
+                    ServiceErrorKind::Internal,
+                    "Qwen preflight did not return a numerical model",
+                )
+            })?;
+            let _span =
+                tracing::debug_span!("llm_load_runtime", provider = "makepad-gguf-cuda").entered();
+            let runtime = Arc::new(
+                GgufRuntime::load_preflight(prepared, cancellation.cloned().unwrap_or_default())
+                    .map_err(map_generation_error)?,
+            );
+            let audit = runtime.audit();
+            tracing::debug!(device = %audit.actual_device_name, model_bytes = audit.model_bytes,
+                load_ms = audit.load_ms, "resident Qwen model loaded for shared scheduling");
+            self.cached_gguf_runtimes
+                .lock()
+                .map_err(map_poison)?
+                .insert(artifacts.root.clone(), runtime);
+            loaded = true;
+        }
+    }
+
     fn generate_gguf(
         &self,
         request: GenerateRequest,
         cancellation: Option<CancellationToken>,
         artifacts: &LlmModelArtifacts,
-        preflight: Option<GgufPreflight>,
+        image_parts: Option<Vec<GgufPromptPart>>,
         sink: &mut impl GenerateEventSink,
     ) -> Result<GenerateResult, ServiceError> {
-        let mut load_options = GgufLoadOptions::orca_qwen_q4(artifacts.model_path.clone());
-        if let Some(context) = request.context_tokens {
-            load_options.max_context = context;
-        }
         sink.send(GenerateEvent::Started {
             model_dir: artifacts.root.display().to_string(),
         })?;
-        let rendered = qwen_chat::render_orca_qwen_single_turn_prompt(
-            request.system_prompt.as_deref(),
+        let mixed_parts = image_parts
+            .map(|parts| {
+                qwen_chat::render_orca_qwen_parts(
+                    request.system_prompt.as_deref(),
+                    parts,
+                    request.thinking_mode,
+                )
+            })
+            .transpose()?;
+        let projector = mixed_parts
+            .as_ref()
+            .map(|_| vision_projector::options(&artifacts.root))
+            .transpose()?;
+        let mut image_token_count = 0usize;
+        let rendered = if let Some(parts) = &mixed_parts {
+            let projector = projector.as_ref().expect("Mixed prompt has projector");
+            let mut rendered = String::new();
+            for part in parts {
+                match part {
+                    GgufPromptPart::Text(text) => rendered.push_str(text),
+                    GgufPromptPart::Image(image) => {
+                        let count = projector
+                            .image_token_count_for_dimensions(image.width, image.height)
+                            .map_err(map_invalid_request_error)?;
+                        image_token_count =
+                            image_token_count.checked_add(count).ok_or_else(|| {
+                                ServiceError::new(
+                                    ServiceErrorKind::InvalidRequest,
+                                    "Image token count overflow",
+                                )
+                            })?;
+                        rendered.push_str(&"<|image_pad|>".repeat(count));
+                    }
+                }
+            }
+            rendered
+        } else {
+            qwen_chat::render_orca_qwen_single_turn_prompt(
+                request.system_prompt.as_deref(),
+                &request.user_prompt,
+                request.thinking_mode,
+            )
+        };
+        let rendered = conversation::insert_history(
+            rendered,
+            request.conversation.as_ref(),
             &request.user_prompt,
             request.thinking_mode,
         );
         let mut generation_options = GgufGenerationOptions {
             max_new_tokens: request.max_new_tokens,
+            context_tokens: request.context_tokens,
+            strict: request.strict,
             timeout: request.timeout_ms.map(Duration::from_millis),
             cancellation: cancellation.clone(),
             ..Default::default()
@@ -665,95 +1156,57 @@ impl TeamyLlmService {
         })?;
         let expected_prompt_token_ids: Vec<usize> = {
             let _span =
-                tracing::info_span!("llm_tokenize", provider = "makepad-gguf-cuda").entered();
-            self.tokenize_prompt(&artifacts.tokenizer_path, &rendered)?
-                .into_iter()
-                .map(|id| id as usize)
-                .collect()
+                tracing::debug_span!("llm_tokenize", provider = "makepad-gguf-cuda").entered();
+            let ids = if let Some(parts) = &mixed_parts {
+                let mut ids = Vec::new();
+                for part in parts {
+                    if let GgufPromptPart::Text(text) = part {
+                        ids.extend(self.tokenize_prompt(&artifacts.tokenizer_path, text)?);
+                    }
+                }
+                ids
+            } else {
+                self.tokenize_prompt(&artifacts.tokenizer_path, &rendered)?
+            };
+            ids.into_iter().map(|id| id as usize).collect()
         };
-        if expected_prompt_token_ids
-            .len()
-            .checked_add(request.max_new_tokens)
-            .is_none_or(|total| total > load_options.max_context as usize)
-        {
-            return Err(ServiceError::new(
-                ServiceErrorKind::InvalidRequest,
-                format!(
-                    "Formatted prompt uses {} tokens and requests {} output tokens, exceeding the {}-token context; raise --context-tokens or reduce input/--max-new-tokens",
-                    expected_prompt_token_ids.len(),
-                    request.max_new_tokens,
-                    load_options.max_context
-                ),
-            ));
+        tracing::debug!(prompt_tokens = expected_prompt_token_ids.len(), image_token_count,
+            context_tokens = ?request.context_tokens, max_new_tokens = ?request.max_new_tokens,
+            strict = request.strict, "submitting generation to resident scheduler");
+        generation_options.max_new_tokens =
+            conversation::completion_limit(&request, expected_prompt_token_ids.len())?;
+        if let Some(chat) = &request.conversation {
+            generation_options.context_tokens = Some(chat.context_tokens);
+            generation_options.strict = true;
         }
         generation_options.expected_prompt_token_ids = Some(expected_prompt_token_ids);
-        // The global GPU guard held by our caller keeps cache replacement and generation serial.
-        self.cached_burn_runtimes
-            .lock()
-            .map_err(|_| {
-                ServiceError::new(
-                    ServiceErrorKind::Internal,
-                    "Burn runtime cache mutex poisoned",
-                )
-            })?
-            .clear();
-        let runtime = {
-            let mut runtimes = self.cached_gguf_runtimes.lock().map_err(|_| {
-                ServiceError::new(
-                    ServiceErrorKind::Internal,
-                    "GGUF runtime cache mutex poisoned",
-                )
-            })?;
-            runtimes.retain(|root, _| root == &artifacts.root);
-            // One resident arena per model. A capacity change must not retain a
-            // second weight copy or silently reuse a smaller KV allocation.
-            if runtimes
-                .get(&artifacts.root)
-                .is_some_and(|runtime| runtime.audit().max_context != load_options.max_context)
-            {
-                tracing::info!(
-                    context_tokens = load_options.max_context,
-                    "replacing GGUF context capacity"
-                );
-                runtimes.remove(&artifacts.root);
-            }
-            if let Some(runtime) = runtimes.get(&artifacts.root) {
-                tracing::debug!(provider = "makepad-gguf-cuda", "reusing resident model");
-                runtime.clone()
-            } else {
-                let _span = tracing::info_span!("llm_load_runtime", provider = "makepad-gguf-cuda")
-                    .entered();
-                let loaded = Arc::new(
-                    match preflight {
-                        Some(prepared) => GgufRuntime::load_preflight(
-                            prepared,
-                            cancellation.clone().unwrap_or_default(),
-                        ),
-                        None => GgufRuntime::load(
-                            load_options,
-                            cancellation.clone().unwrap_or_default(),
-                        ),
-                    }
-                    .map_err(map_generation_error)?,
-                );
-                let audit = loaded.audit();
-                tracing::info!(device = %audit.actual_device_name, model_bytes = audit.model_bytes,
-                    load_ms = audit.load_ms, quantized = audit.quantized_weight_residency,
-                    source_revision = %audit.source_revision, "resident GGUF model loaded");
-                runtimes.insert(artifacts.root.clone(), loaded.clone());
-                loaded
-            }
-        };
-        let report = runtime
-            .generate_with_events(&rendered, generation_options, &mut |token_id, text| {
-                sink.send(GenerateEvent::Token {
-                    token_id,
-                    text: text.to_owned(),
-                })
-                .map_err(|error| eyre::eyre!(error.to_string()))
+        let resident = self.acquire_gguf_runtime(
+            artifacts,
+            generation_options.context_tokens,
+            generation_options.strict,
+            cancellation.as_ref(),
+        )?;
+        let runtime = &resident.runtime;
+        if let Some(projector) = projector {
+            runtime
+                .configure_projector(projector)
+                .map_err(map_generation_error)?;
+        }
+        let mut token_sink = |token_id, text: &str| {
+            sink.send(GenerateEvent::Token {
+                token_id,
+                text: text.to_owned(),
             })
-            .map_err(map_generation_error)?;
-        tracing::info!(prompt_tokens = report.prompt_token_count,
+            .map_err(|error| eyre::eyre!(error.to_string()))
+        };
+        let report = match &mixed_parts {
+            Some(parts) => {
+                runtime.generate_parts_with_events(parts, generation_options, &mut token_sink)
+            }
+            None => runtime.generate_with_events(&rendered, generation_options, &mut token_sink),
+        }
+        .map_err(map_generation_error)?;
+        tracing::debug!(prompt_tokens = report.prompt_token_count, image_tokens = report.image_token_count,
             generated_tokens = report.generated_token_ids.len(), prefill_ms = report.prefill_ms,
             decode_ms = report.decode_ms, stop_reason = %report.stop_reason, "GGUF generation completed");
         sink.send(GenerateEvent::Completed {
@@ -818,8 +1271,8 @@ impl TeamyLlmService {
             return Ok(cached);
         }
 
-        let _span = tracing::info_span!("llm_load_runtime").entered();
-        tracing::info!(model_dir = %artifacts.root.display(), "loading Burn CUDA runtime into service cache");
+        let _span = tracing::debug_span!("llm_load_runtime").entered();
+        tracing::debug!(model_dir = %artifacts.root.display(), "loading Burn CUDA runtime into service cache");
         let loaded =
             Arc::new(load_cached_burn_text_cuda_runtime(artifacts).map_err(map_generation_error)?);
         let mut runtimes = self.cached_burn_runtimes.lock().map_err(|_| {
@@ -838,6 +1291,7 @@ impl TeamyLlmService {
         &self,
         model_dir: &Path,
         context_tokens: Option<u32>,
+        strict: bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(LlmModelArtifacts, Option<GgufPreflight>), ServiceError> {
         // Structural inspection has an explicit API and never enters the validated cache.
@@ -861,6 +1315,12 @@ impl TeamyLlmService {
                 .map(|artifacts| (artifacts, None));
         }
         let mut options = GgufLoadOptions::orca_qwen_q4(artifacts.model_path.clone());
+        let scheduling = *self.scheduling.lock().map_err(map_poison)?;
+        options.max_sequences = scheduling.max_concurrent;
+        options.batch_wait = scheduling.batch_wait;
+        options.vram_reserve_bytes = scheduling.vram_reserve_bytes;
+        options.prefill_batch_size = scheduling.prefill_tokens;
+        options.strict = strict;
         if let Some(context) = context_tokens {
             options.max_context = context;
         }
@@ -874,7 +1334,7 @@ impl TeamyLlmService {
                 )
             })?
             .get(&artifacts.root)
-            .is_some_and(|runtime| runtime.audit().max_context == options.max_context);
+            .is_some();
         let token = cancellation
             .map(CancellationToken::child_token)
             .unwrap_or_default();
@@ -947,13 +1407,33 @@ impl TeamyLlmService {
     }
 }
 
+pub(crate) fn bail_if_cancelled(
+    token: &CancellationToken,
+) -> std::result::Result<(), teamy_cancellation::CancellationError> {
+    if token.is_cancelled() {
+        Err(teamy_cancellation::CancellationError::new(
+            token
+                .cancellation_reason()
+                .unwrap_or_else(|| String::from("Operation cancelled")),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn check_cancelled(cancellation_token: Option<&CancellationToken>) -> Result<(), ServiceError> {
     let Some(cancellation_token) = cancellation_token else {
         return Ok(());
     };
-    cancellation_token
-        .bail_if_cancelled()
+    bail_if_cancelled(cancellation_token)
         .map_err(|error| ServiceError::new(ServiceErrorKind::Cancelled, error.to_string()))
+}
+
+fn map_poison<T>(_: std::sync::PoisonError<T>) -> ServiceError {
+    ServiceError::new(
+        ServiceErrorKind::Internal,
+        "GPU residency state lock poisoned",
+    )
 }
 
 struct ServiceBackendSink<'a, S: GenerateEventSink> {
@@ -1005,7 +1485,12 @@ fn map_internal_error(error: eyre::Report) -> ServiceError {
 }
 
 fn map_generation_error(error: eyre::Report) -> ServiceError {
-    if is_generation_timeout_error(&error)
+    if teamy_llm_makepad_gguf::is_gpu_resource_exhausted(&error) {
+        ServiceError::new(
+            ServiceErrorKind::GpuResourceExhausted,
+            "GPU allocation or VRAM capacity check failed",
+        )
+    } else if is_generation_timeout_error(&error)
         || teamy_llm_makepad_gguf::is_generation_timeout_error(&error)
     {
         ServiceError::new(ServiceErrorKind::Timeout, error.to_string())
@@ -1035,6 +1520,23 @@ pub fn default_prepare_request(model: Option<String>) -> PrepareModelRequest {
 mod queue_tests {
     use super::*;
     #[test]
+    fn prefill_default_and_explicit_configuration_have_stable_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = TeamyLlmService::new(
+            AppHome(temp.path().join("app")),
+            CacheHome(temp.path().join("cache")),
+        );
+        assert_eq!(service.scheduling.lock().unwrap().prefill_tokens, 64);
+        service.configure_prefill(16).unwrap();
+        service.configure_scheduling(2, 0).unwrap();
+        for invalid in [0, 257] {
+            assert!(service.configure_prefill(invalid).is_err());
+            assert_eq!(service.scheduling.lock().unwrap().prefill_tokens, 16);
+        }
+        service.configure_prefill(DEFAULT_PREFILL_TOKENS).unwrap();
+        assert_eq!(service.scheduling.lock().unwrap().prefill_tokens, 64);
+    }
+    #[test]
     fn invalid_generation_bounds_fail_before_model_or_gpu_access() {
         let temp = tempfile::tempdir().unwrap();
         let service = TeamyLlmService::new(
@@ -1043,13 +1545,16 @@ mod queue_tests {
         );
         for (max_new_tokens, timeout_ms) in [(0, None), (1, Some(0))] {
             let request = GenerateRequest {
+                conversation: None,
                 selector: ModelSelector::default(),
                 system_prompt: None,
                 user_prompt: "Synthetic prompt".into(),
+                user_content: None,
                 thinking_mode: ThinkingMode::Direct,
-                max_new_tokens,
+                max_new_tokens: Some(max_new_tokens),
                 timeout_ms,
                 context_tokens: None,
+                strict: false,
             };
             let error = service
                 .generate(request, &mut |_| {
@@ -1088,7 +1593,124 @@ mod queue_tests {
             ServiceErrorKind::Cancelled
         );
     }
+
+    #[test]
+    fn qwen_read_leases_share_access_and_exclude_backend_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = TeamyLlmService::new(
+            AppHome(temp.path().join("app")),
+            CacheHome(temp.path().join("cache")),
+        );
+        let first = service.read_gpu_access(None).unwrap();
+        let second = service.read_gpu_access(None).unwrap();
+        assert!(service.gpu_queue.try_write().is_err());
+        drop(first);
+        assert!(service.gpu_queue.try_write().is_err());
+        drop(second);
+        assert!(service.gpu_queue.try_write().is_ok());
+    }
+
+    #[test]
+    fn cancelled_shared_request_does_not_wait_for_exclusive_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = TeamyLlmService::new(
+            AppHome(temp.path().join("app")),
+            CacheHome(temp.path().join("cache")),
+        );
+        let exclusive = service.lock_gpu_queue(None).unwrap();
+        let cancellation = CancellationToken::new();
+        cancellation.request_cancel("synthetic cancellation");
+        assert_eq!(
+            service
+                .read_gpu_access(Some(&cancellation))
+                .unwrap_err()
+                .kind,
+            ServiceErrorKind::Cancelled
+        );
+        drop(exclusive);
+    }
 }
 
 #[cfg(feature = "vox")]
 pub mod vox_api;
+
+#[cfg(test)]
+mod routine_logging_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn capture(level: tracing::Level) -> String {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(bytes.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(level)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let service =
+                TeamyLlmService::new(AppHome("unused".into()), CacheHome("unused".into()));
+            let request = GenerateRequest {
+                conversation: None,
+                selector: ModelSelector::default(),
+                system_prompt: None,
+                user_prompt: String::new(),
+                user_content: None,
+                thinking_mode: teamy_llm_core::ThinkingMode::Direct,
+                max_new_tokens: Some(1),
+                timeout_ms: None,
+                context_tokens: None,
+                strict: false,
+            };
+            let error = service
+                .generate_with_cancellation(request, None, &mut |_event| Ok(()))
+                .unwrap_err();
+            assert!(error.to_string().contains("empty"));
+        });
+        String::from_utf8(bytes.lock().unwrap().clone()).unwrap()
+    }
+    #[test]
+    fn actual_generation_entry_span_is_quiet_at_info_and_retains_debug_close_timing() {
+        let info = capture(tracing::Level::INFO);
+        assert!(!info.contains("llm_generate"));
+        assert!(!info.contains("close"));
+        let debug = capture(tracing::Level::DEBUG);
+        assert!(debug.contains("llm_generate"));
+        assert!(debug.contains("time.busy"));
+        assert!(debug.contains("time.idle"));
+    }
+}
+
+#[cfg(test)]
+mod failure_mapping_tests {
+    use super::*;
+    #[test]
+    fn typed_allocation_survives_service_mapping_without_raw_details() {
+        let error = eyre::eyre!("FAKE_ARG_SECRET FAKE_ENV_SECRET")
+            .wrap_err(teamy_llm_makepad_gguf::GpuResourceExhausted);
+        let mapped = map_generation_error(error);
+        assert_eq!(mapped.kind, ServiceErrorKind::GpuResourceExhausted);
+        assert!(!mapped.message.contains("SECRET"));
+        for text in [
+            "out of memory FAKE_SECRET",
+            "provider failed FAKE_SECRET",
+            "invalid CUDA driver FAKE_SECRET",
+        ] {
+            assert_eq!(
+                map_generation_error(eyre::eyre!(text)).kind,
+                ServiceErrorKind::BackendUnavailable
+            );
+        }
+    }
+}

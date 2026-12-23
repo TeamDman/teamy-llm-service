@@ -1097,7 +1097,9 @@ pub fn create_context_dirty_buffer(
     let dirty_size = dirty_size.max(1);
     let arena = ctx.mem_buffer();
     let used = if ctx.ro_split() != 0 {
-        ctx.used_mem().saturating_sub(ctx.ro_split()).min(arena.len())
+        ctx.used_mem()
+            .saturating_sub(ctx.ro_split())
+            .min(arena.len())
     } else {
         ctx.used_mem().min(arena.len())
     };
@@ -1289,7 +1291,14 @@ pub fn compile_prepared_graph_with_main_buffer(
     } else {
         None
     };
-    compile_prepared_graph_from_buffers(runtime, prepared, main_buffer.clone(), tail_buffer, None, 0)
+    compile_prepared_graph_from_buffers(
+        runtime,
+        prepared,
+        main_buffer.clone(),
+        tail_buffer,
+        None,
+        0,
+    )
 }
 
 pub fn compile_prepared_graph_with_context_buffers(
@@ -1342,10 +1351,7 @@ impl MetalGraphSession {
             } else {
                 0
             };
-            let dirty_needed = prepared
-                .main_buffer_size
-                .saturating_sub(ro_split)
-                .max(1);
+            let dirty_needed = prepared.main_buffer_size.saturating_sub(ro_split).max(1);
             tracing::debug!(
                 target: "teamy_llm_makepad_gguf::metal",
                 ro_split, dirty_needed,
@@ -1577,10 +1583,7 @@ fn compiled_tensor_range(
     let (buf, off) = if on_ro {
         (1u8, binding.offset_bytes)
     } else {
-        (
-            0u8,
-            binding.offset_bytes.saturating_sub(compiled.ro_split),
-        )
+        (0u8, binding.offset_bytes.saturating_sub(compiled.ro_split))
     };
     Some(MetalMemRange {
         buf,
@@ -1675,8 +1678,6 @@ fn node_range_status(
     }
 }
 
-
-
 fn push_node_ranges(
     compiled: &MetalCompiledGraph,
     tensor: &Tensor,
@@ -1720,7 +1721,14 @@ fn collect_tensor_bindings(
     ctx: &Context,
     graph: &Graph,
     plan: &crate::metal_selector::MetalGraphPlan,
-) -> Result<(BTreeMap<TensorId, MetalTensorBinding>, usize, BTreeSet<TensorId>), String> {
+) -> Result<
+    (
+        BTreeMap<TensorId, MetalTensorBinding>,
+        usize,
+        BTreeSet<TensorId>,
+    ),
+    String,
+> {
     let tensors = ctx.tensors();
     // Only tensors the fused execute list (plus host-read leafs) need a
     // slot. Sweeping every raw ggml node allocated fused-away NORM/MUL
@@ -2079,7 +2087,10 @@ fn create_main_buffer(
     let used = main_buffer_used_bytes(ctx, len)?;
     let total = len.max(1);
     let buffer = runtime.create_buffer(total, storage)?;
-    for (index, chunk) in ctx.mem_buffer()[..used].chunks(MAIN_BUFFER_WRITE_CHUNK).enumerate() {
+    for (index, chunk) in ctx.mem_buffer()[..used]
+        .chunks(MAIN_BUFFER_WRITE_CHUNK)
+        .enumerate()
+    {
         runtime.write_buffer(&buffer, index * MAIN_BUFFER_WRITE_CHUNK, chunk)?;
     }
     if used < total {
@@ -3455,12 +3466,9 @@ fn dispatch_norm(
         .tensor(src0_id)
         .ok_or_else(|| format!("norm src0 {} is invalid", src0_id))?;
     let src0_shape = shape4(src0)?;
-    let output = ctx.tensor(node.output_id).ok_or_else(|| {
-        format!(
-            "norm fused dst {} is invalid",
-            node.output_id
-        )
-    })?;
+    let output = ctx
+        .tensor(node.output_id)
+        .ok_or_else(|| format!("norm fused dst {} is invalid", node.output_id))?;
     let dst_shape = shape4(output)?;
     let is_c4 = src0_shape.ne[0] % 4 == 0;
     let ne00_t = if is_c4 {
@@ -3479,9 +3487,9 @@ fn dispatch_norm(
     let mut nbf3 = [src0_shape.nb[3]; 3];
     let mut fuse_ids = [src0_id, src0_id];
     for (slot, &fuse_id) in node.fuse_src_ids.iter().take(2).enumerate() {
-        let fuse = ctx.tensor(fuse_id).ok_or_else(|| {
-            format!("norm fused src{} {} is invalid", slot, fuse_id)
-        })?;
+        let fuse = ctx
+            .tensor(fuse_id)
+            .ok_or_else(|| format!("norm fused src{} {} is invalid", slot, fuse_id))?;
         let fuse_shape = shape4(fuse)?;
         nef1[slot + 1] = fuse_shape.ne[1];
         nef2[slot + 1] = fuse_shape.ne[2];
@@ -5821,7 +5829,10 @@ fn tail_node_buffer_ref<'a>(
 }
 
 #[allow(dead_code)]
-fn dummy_buffer_ref<'a>(index: u64, buffer: &'a makepad_ai_metal::MetalBuffer) -> MetalBufferBindingRef<'a> {
+fn dummy_buffer_ref<'a>(
+    index: u64,
+    buffer: &'a makepad_ai_metal::MetalBuffer,
+) -> MetalBufferBindingRef<'a> {
     MetalBufferBindingRef {
         index,
         buffer,
@@ -6019,11 +6030,11 @@ mod tests {
     use super::*;
     use crate::context::Context;
     use crate::core::{InitParams, ScaleMode, SortOrder};
-    use makepad_ai_loader::quant::f16_to_f32;
-    use makepad_ai_loader::quant::f32_to_f16;
     use crate::graph::Graph;
     use crate::op::{GluOp, Op, UnaryOp};
     use crate::tensor::{ggml_row_size_for_type, BufferUsage, TensorType};
+    use makepad_ai_loader::quant::f16_to_f32;
+    use makepad_ai_loader::quant::f32_to_f16;
 
     #[test]
     fn prepare_graph_collects_bindings_and_tail_bytes() {
@@ -6198,7 +6209,14 @@ mod tests {
 
     fn scale_chain_ctx(
         leaf_view_of_mid: bool,
-    ) -> (Context, TensorId, TensorId, TensorId, Option<TensorId>, Graph) {
+    ) -> (
+        Context,
+        TensorId,
+        TensorId,
+        TensorId,
+        Option<TensorId>,
+        Graph,
+    ) {
         // no_alloc so activations are planner-owned (CPU-arena tensors have
         // fixed offsets and are never released/reused).
         let mut ctx = Context::new(InitParams {
@@ -7632,7 +7650,9 @@ mod tests {
             let src = ctx
                 .new_tensor_2d(TensorType::F32, ne0, ne1, BufferUsage::Activations)
                 .unwrap();
-            let out = ctx.unary(src, UnaryOp::Silu, BufferUsage::Activations).unwrap();
+            let out = ctx
+                .unary(src, UnaryOp::Silu, BufferUsage::Activations)
+                .unwrap();
             let values: Vec<f32> = (0..ne0 * ne1)
                 .map(|i| ((i as f32 + 0.37) * 0.618_034).fract() * 8.0 - 4.0)
                 .collect();
@@ -7853,7 +7873,12 @@ mod tests {
                 .unwrap();
             let last_conv_states_rows = ctx.cont_2d(last_conv_states, r_width, n_seqs).unwrap();
             let r_cache_update = ctx
-                .set_rows(r_cache, last_conv_states_rows, state_rows, BufferUsage::State)
+                .set_rows(
+                    r_cache,
+                    last_conv_states_rows,
+                    state_rows,
+                    BufferUsage::State,
+                )
                 .unwrap();
             let conv_out = ctx
                 .ssm_conv(conv_input, kernel, BufferUsage::Activations)

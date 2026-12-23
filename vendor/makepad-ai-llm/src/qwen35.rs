@@ -226,50 +226,44 @@ fn load_layer_tensors(
         required_tensor(model, &layer_name(index, "post_attention_norm", "weight"))?;
 
     let attention = match kind {
-                Qwen35LayerKind::Attention => Some(Qwen35AttentionTensors {
-                    wq: required_tensor(model, &layer_name(index, "attn_q", "weight"))?,
-                    wk: required_tensor(model, &layer_name(index, "attn_k", "weight"))?,
-                    wv: required_tensor(model, &layer_name(index, "attn_v", "weight"))?,
-                    wo: required_tensor(model, &layer_name(index, "attn_output", "weight"))?,
-                    attn_q_norm: required_tensor(
-                        model,
-                        &layer_name(index, "attn_q_norm", "weight"),
-                    )?,
-                    attn_k_norm: required_tensor(
-                        model,
-                        &layer_name(index, "attn_k_norm", "weight"),
-                    )?,
-                    scales: Qwen35AttentionScales {
-                        wq: optional_tensor(model, &layer_name(index, "attn_q", "scale")),
-                        wk: optional_tensor(model, &layer_name(index, "attn_k", "scale")),
-                        wv: optional_tensor(model, &layer_name(index, "attn_v", "scale")),
-                        wo: optional_tensor(model, &layer_name(index, "attn_output", "scale")),
-                    },
-                }),
-                Qwen35LayerKind::Recurrent => None,
-            };
+        Qwen35LayerKind::Attention => Some(Qwen35AttentionTensors {
+            wq: required_tensor(model, &layer_name(index, "attn_q", "weight"))?,
+            wk: required_tensor(model, &layer_name(index, "attn_k", "weight"))?,
+            wv: required_tensor(model, &layer_name(index, "attn_v", "weight"))?,
+            wo: required_tensor(model, &layer_name(index, "attn_output", "weight"))?,
+            attn_q_norm: required_tensor(model, &layer_name(index, "attn_q_norm", "weight"))?,
+            attn_k_norm: required_tensor(model, &layer_name(index, "attn_k_norm", "weight"))?,
+            scales: Qwen35AttentionScales {
+                wq: optional_tensor(model, &layer_name(index, "attn_q", "scale")),
+                wk: optional_tensor(model, &layer_name(index, "attn_k", "scale")),
+                wv: optional_tensor(model, &layer_name(index, "attn_v", "scale")),
+                wo: optional_tensor(model, &layer_name(index, "attn_output", "scale")),
+            },
+        }),
+        Qwen35LayerKind::Recurrent => None,
+    };
 
-            let recurrent = match kind {
-                Qwen35LayerKind::Attention => None,
-                Qwen35LayerKind::Recurrent => Some(Qwen35RecurrentTensors {
-                    wqkv: required_tensor(model, &layer_name(index, "attn_qkv", "weight"))?,
-                    wqkv_gate: required_tensor(model, &layer_name(index, "attn_gate", "weight"))?,
-                    ssm_conv1d: required_tensor(model, &layer_name(index, "ssm_conv1d", "weight"))?,
-                    ssm_dt: required_tensor(model, &layer_name(index, "ssm_dt", "bias"))?,
-                    ssm_a: required_tensor(model, &layer_scalar_name(index, "ssm_a"))?,
-                    ssm_beta: required_tensor(model, &layer_name(index, "ssm_beta", "weight"))?,
-                    ssm_alpha: required_tensor(model, &layer_name(index, "ssm_alpha", "weight"))?,
-                    ssm_norm: required_tensor(model, &layer_name(index, "ssm_norm", "weight"))?,
-                    ssm_out: required_tensor(model, &layer_name(index, "ssm_out", "weight"))?,
-                    scales: Qwen35RecurrentScales {
-                        wqkv: optional_tensor(model, &layer_name(index, "attn_qkv", "scale")),
-                        wqkv_gate: optional_tensor(model, &layer_name(index, "attn_gate", "scale")),
-                        ssm_out: optional_tensor(model, &layer_name(index, "ssm_out", "scale")),
-                        ssm_alpha: optional_tensor(model, &layer_name(index, "ssm_alpha", "scale")),
-                        ssm_beta: optional_tensor(model, &layer_name(index, "ssm_beta", "scale")),
-                    },
-                }),
-            };
+    let recurrent = match kind {
+        Qwen35LayerKind::Attention => None,
+        Qwen35LayerKind::Recurrent => Some(Qwen35RecurrentTensors {
+            wqkv: required_tensor(model, &layer_name(index, "attn_qkv", "weight"))?,
+            wqkv_gate: required_tensor(model, &layer_name(index, "attn_gate", "weight"))?,
+            ssm_conv1d: required_tensor(model, &layer_name(index, "ssm_conv1d", "weight"))?,
+            ssm_dt: required_tensor(model, &layer_name(index, "ssm_dt", "bias"))?,
+            ssm_a: required_tensor(model, &layer_scalar_name(index, "ssm_a"))?,
+            ssm_beta: required_tensor(model, &layer_name(index, "ssm_beta", "weight"))?,
+            ssm_alpha: required_tensor(model, &layer_name(index, "ssm_alpha", "weight"))?,
+            ssm_norm: required_tensor(model, &layer_name(index, "ssm_norm", "weight"))?,
+            ssm_out: required_tensor(model, &layer_name(index, "ssm_out", "weight"))?,
+            scales: Qwen35RecurrentScales {
+                wqkv: optional_tensor(model, &layer_name(index, "attn_qkv", "scale")),
+                wqkv_gate: optional_tensor(model, &layer_name(index, "attn_gate", "scale")),
+                ssm_out: optional_tensor(model, &layer_name(index, "ssm_out", "scale")),
+                ssm_alpha: optional_tensor(model, &layer_name(index, "ssm_alpha", "scale")),
+                ssm_beta: optional_tensor(model, &layer_name(index, "ssm_beta", "scale")),
+            },
+        }),
+    };
 
     Ok(Qwen35LayerTensors {
         index,

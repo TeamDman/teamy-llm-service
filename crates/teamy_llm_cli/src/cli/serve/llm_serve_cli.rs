@@ -16,9 +16,25 @@ pub struct ServeCli {
     #[facet(flatten, default)]
     pub selection: ModelSelectionArgs,
     /// Positive total input and output capacity for the prewarmed model session.
-    /// Requires --model or --model-dir; clients should request the same capacity.
+    /// Requires --model or --model-dir; memory admission may grow request capacity.
     #[facet(args::named)]
     pub context_tokens: Option<u32>,
+    /// Maximum simultaneously active Qwen requests; excess requests wait for a slot.
+    #[facet(args::named, default = 2)]
+    pub max_concurrent: usize,
+    /// Accumulate new requests for this many milliseconds before an idle scheduling pass.
+    #[facet(args::named, default = 0)]
+    pub batch_wait_ms: u64,
+    // Pinned Figue renders only the first doc line for an option.
+    /// Prefill tokens per GPU step (1–256; default 64): larger chunks favor throughput but can use more activation/workspace memory and delay other work/cancellation. Chunk size changes floating-point scores and can change selections; configurations are not numerically identical. Use 16 for the previous qualified scoring configuration; restart the daemon to apply.
+    #[facet(args::named, default = teamy_llm_service::DEFAULT_PREFILL_TOKENS)]
+    pub prefill_tokens: usize,
+    /// GPU headroom in MiB reserved for other applications and allocator uncertainty.
+    #[facet(args::named, default = 1024)]
+    pub vram_reserve_mib: u64,
+    /// Reject a prewarm capacity beyond model or available memory capacity instead of warning.
+    #[facet(args::named, default)]
+    pub strict: bool,
 }
 
 pub fn default_local_address() -> String {
@@ -72,7 +88,15 @@ impl ServeCli {
         self,
         service: TeamyLlmService,
         cancellation: CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<crate::cli::cli_output::CliOutput> {
+        let elapsed_duration_warn_threshold = None /* Resident daemon runs until explicitly stopped. */;
+        self.run(service, cancellation).await?;
+        Ok(crate::cli::cli_output::CliOutput::none(
+            elapsed_duration_warn_threshold,
+        ))
+    }
+
+    async fn run(self, service: TeamyLlmService, cancellation: CancellationToken) -> Result<()> {
         validate_local_address(&self.address)?;
         self.selection.to_selector()?;
         ensure!(
@@ -84,7 +108,14 @@ impl ServeCli {
             self.context_tokens.is_none() || prewarm,
             "serve --context-tokens requires an explicit --model or --model-dir to prewarm"
         );
-        cancellation.bail_if_cancelled()?;
+        service.configure_scheduling(self.max_concurrent, self.batch_wait_ms)?;
+        service.configure_prefill(self.prefill_tokens)?;
+        service.configure_vram_reserve(
+            self.vram_reserve_mib
+                .checked_mul(1 << 20)
+                .ok_or_else(|| eyre::eyre!("--vram-reserve-mib overflows byte accounting"))?,
+        )?;
+        crate::bail_if_cancelled(&cancellation)?;
         if prewarm {
             let mut request = generation_request(
                 &service,
@@ -96,6 +127,7 @@ impl ServeCli {
                 "Warmup.".into(),
             )?;
             request.context_tokens = self.context_tokens;
+            request.strict = self.strict;
             let started = Instant::now();
             let warm_service = service.clone();
             let warm_cancellation = cancellation.clone();
@@ -114,7 +146,7 @@ impl ServeCli {
             })
             .await
             .wrap_err("resident prewarm worker failed")??;
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(&cancellation)?;
             tracing::info!(
                 model = self.selection.model.as_deref().unwrap_or("explicit-directory"),
                 context_tokens = ?self.context_tokens,
@@ -124,18 +156,25 @@ impl ServeCli {
         } else {
             tracing::info!("starting local IPC listener; models will load lazily on first request");
         }
-        tracing::info!(address = %self.address, "serving Teamy LLM over Vox local IPC");
+        tracing::info!(address = %self.address, max_concurrent = self.max_concurrent, batch_wait_ms = self.batch_wait_ms, "serving Teamy LLM over Vox local IPC");
         // The service helper cancels and drains active native jobs as well as
         // stopping the listener; dropping only Vox's listener leaves its
         // spawned connection handlers alive during runtime shutdown.
-        teamy_llm_service::vox_api::serve_local_with_cancellation(
+        teamy_llm_service::vox_api::serve_local_with_identity(
             &self.address,
             service,
             cancellation.clone(),
+            teamy_llm_service::runtime_status::ServerIdentity {
+                pid: std::process::id(),
+                build: crate::version(),
+                endpoint: self.address.clone(),
+            },
         )
         .await
         .wrap_err("local inference server stopped")?;
-        cancellation.bail_if_cancelled()?;
+        if cancellation.is_cancelled() {
+            tracing::info!("local inference server stopped after draining active work");
+        }
         Ok(())
     }
 }
@@ -155,6 +194,29 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_flags_have_parallel_defaults_and_allow_explicit_accumulation() {
+        for (arguments, max_concurrent, batch_wait_ms) in [
+            (vec!["serve"], 2, 0),
+            (
+                vec!["serve", "--max-concurrent", "4", "--batch-wait-ms", "250"],
+                4,
+                250,
+            ),
+        ] {
+            let cli = crate::cli::parse(arguments).into_result().unwrap().value;
+            let crate::cli::Command::Serve(options) = cli.command else {
+                panic!("serve");
+            };
+            assert_eq!(options.max_concurrent, max_concurrent);
+            assert_eq!(options.batch_wait_ms, batch_wait_ms);
+            assert_eq!(
+                options.prefill_tokens,
+                teamy_llm_service::DEFAULT_PREFILL_TOKENS
+            );
+        }
+    }
+
+    #[test]
     fn nonlocal_and_control_character_endpoints_are_rejected() {
         for address in [
             "tcp://127.0.0.1:1234",
@@ -164,6 +226,63 @@ mod tests {
             "local://unsafe\npipe",
         ] {
             assert!(validate_local_address(address).is_err(), "{address:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_prefill_chunk_and_reserve_are_parsed_without_changing_defaults() {
+        let cli = crate::cli::parse(vec![
+            "serve",
+            "--prefill-tokens",
+            "128",
+            "--vram-reserve-mib",
+            "2048",
+        ])
+        .into_result()
+        .unwrap()
+        .value;
+        let crate::cli::Command::Serve(options) = cli.command else {
+            panic!("serve")
+        };
+        assert_eq!(options.prefill_tokens, 128);
+        assert_eq!(options.vram_reserve_mib, 2048);
+    }
+
+    #[test]
+    fn previous_prefill_scoring_configuration_remains_an_explicit_override() {
+        let cli = crate::cli::parse(["serve", "--prefill-tokens", "16"])
+            .into_result()
+            .unwrap()
+            .value;
+        let crate::cli::Command::Serve(options) = cli.command else {
+            panic!("serve")
+        };
+        assert_eq!(options.prefill_tokens, 16);
+        assert_eq!(options.max_concurrent, 2);
+    }
+
+    #[test]
+    fn generated_help_explains_the_prefill_default_tradeoffs_and_rollback() {
+        let figue::DriverError::Help { text, suggestion } =
+            crate::cli::parse(["serve", "--help"]).unwrap_err()
+        else {
+            panic!("serve help")
+        };
+        assert!(suggestion.is_none());
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "--prefill-tokens",
+            "default 64",
+            "throughput",
+            "memory",
+            "delay other work",
+            "floating-point scores",
+            "can change selections",
+            "not numerically identical",
+            "Use 16",
+            "restart the daemon",
+        ] {
+            assert!(text.contains(required), "missing {required:?} in {text}");
         }
     }
 

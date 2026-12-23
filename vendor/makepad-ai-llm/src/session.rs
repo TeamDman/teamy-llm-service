@@ -4,19 +4,22 @@ use std::sync::Arc;
 
 use crate::{ggml_row_size_for_type, TensorType};
 
+use crate::draft_vocab::DraftVocab;
 use crate::error::{LlamaError, Result};
 use crate::exec::{CompiledHybridDecode, ExecContextBuffers, ExecRuntime};
-use crate::draft_vocab::DraftVocab;
 use crate::model::LlamaModel;
 use crate::plan::ModelExecutionPlan;
-use crate::slots::MROPE_COMPONENTS;
 use crate::runtime::{
     allocate_hybrid_shared_cache_tensors, HybridCacheLayout, HybridCacheShape, HybridCacheTypes,
     HybridDecodeBatchLayout, HybridDecodeRun, HybridDecodeSpec, HybridLayerSpec,
     HybridSharedCacheTensorIds, LogitsProbeInput, ProbeInputKind,
 };
+use crate::slots::MROPE_COMPONENTS;
 use crate::vocab::LlamaVocab;
 use crate::weights::LoadedGgufWeights;
+
+#[path = "session_prefill.rs"]
+mod prefill;
 
 const DEFAULT_EXTRA_ACTIVATION_BYTES: usize = 512 << 20;
 // Was 1 while batched prefill produced garbage — root cause was the non-flat
@@ -87,6 +90,8 @@ pub struct LlamaGeneration {
 enum SessionGraphKind {
     /// The main network, token-id input.
     Main,
+    /// Text decision prefill that retains state and needs no output logits.
+    MainStateOnly,
     /// The main network with precomputed embeddings (image spans).
     MainEmbeddings,
     /// The main network with per-token recurrent state checkpoints, used for
@@ -279,9 +284,10 @@ fn build_restricted_draft_head(
         .ctx
         .write_tensor_data(head, &gathered)
         .map_err(LlamaError::format)?;
-    weights
-        .tensor_ids
-        .insert(crate::qwen35_runtime::MTP_DRAFT_HEAD_TENSOR.to_string(), head);
+    weights.tensor_ids.insert(
+        crate::qwen35_runtime::MTP_DRAFT_HEAD_TENSOR.to_string(),
+        head,
+    );
     Ok(())
 }
 
@@ -500,6 +506,7 @@ pub struct LlamaSession {
     /// that exists today.
     attention_arena_rows: usize,
     context_extra_bytes: usize,
+    uses_slot_api: bool,
     weights: LoadedGgufWeights,
     graphs: SessionGraphSet,
     token_ids: Vec<i32>,
@@ -553,7 +560,12 @@ impl LlamaSession {
         mapping: Arc<crate::MappedRegion>,
         progress: &mut dyn FnMut(&str, f64),
     ) -> Result<Self> {
-        Self::from_owned_model_with_mapping_and_progress(model.clone(), config, Some(mapping), progress)
+        Self::from_owned_model_with_mapping_and_progress(
+            model.clone(),
+            config,
+            Some(mapping),
+            progress,
+        )
     }
 
     pub fn model(&self) -> &LlamaModel {
@@ -680,6 +692,182 @@ impl LlamaSession {
         Ok(self.attention_cache_bytes()? / self.attention_arena_rows.max(1))
     }
 
+    pub fn recurrent_cache_bytes(&self) -> usize {
+        self.graphs
+            .shared_cache
+            .recurrent
+            .values()
+            .map(|ids| {
+                [ids.r_cache, ids.s_cache]
+                    .into_iter()
+                    .filter_map(|id| self.weights.ctx.tensor(id))
+                    .map(|t| t.nbytes())
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    /// Exact main arena allocations and a current driver memory snapshot.
+    pub fn memory_snapshot(
+        &self,
+    ) -> Result<(usize, usize, usize, Option<crate::CudaDeviceFeatures>)> {
+        let (weights, mutable) = self
+            .graphs
+            .shared_runtime
+            .buffer_bytes(&self.graphs.shared_buffers);
+        let (scratch, features) = match &self.graphs.shared_runtime {
+            crate::ExecRuntime::Cuda(runtime) => {
+                (runtime.scratch_bytes(), Some(runtime.live_features()?))
+            }
+            _ => (0, None),
+        };
+        Ok((weights, mutable, scratch, features))
+    }
+
+    /// Rebuild only cache metadata and the mutable CUDA arena. Model weights stay resident.
+    /// All previous slot histories are discarded; the owner must replay them from host records.
+    pub fn resize_slot_cache(&mut self, max_context: u32, max_sequences: u32) -> Result<()> {
+        if self.mtp.is_some() {
+            return Err(LlamaError::unsupported(
+                "dynamic cache resizing with MTP is not implemented",
+            ));
+        }
+        if max_sequences == 0 {
+            return Err(LlamaError::format("cache needs at least one sequence"));
+        }
+        let config = LlamaSessionConfig {
+            max_context: Some(max_context),
+            max_sequences,
+            ..self.config
+        };
+        let capacity = resolve_max_context(&self.model, config)?;
+        let rows = capacity
+            .checked_mul(max_sequences)
+            .filter(|rows| *rows <= i32::MAX as u32)
+            .ok_or_else(|| {
+                LlamaError::format("resized attention rows exceed addressable positions")
+            })?;
+        let mut spec = self.model.hybrid_decode_spec(
+            rows,
+            1,
+            config.attention_k_type,
+            config.attention_v_type,
+            config.recurrent_r_type,
+            config.recurrent_s_type,
+        )?;
+        spec.hidden_carry = None;
+        for layer in &mut spec.layers {
+            if let HybridLayerSpec::Recurrent { decode, .. } = layer {
+                decode.cache.max_sequences = max_sequences;
+            }
+        }
+        let mapping = self.weights.ctx.ro_region().cloned().ok_or_else(|| {
+            LlamaError::unsupported("cache resizing requires mapped model weights")
+        })?;
+        let template = self.plan.hybrid_cache.as_ref().ok_or_else(|| {
+            LlamaError::unsupported("cache resizing requires hybrid cache metadata")
+        })?;
+        let cache_spec = template.materialize(
+            HybridCacheShape {
+                n_ctx_seq: rows,
+                n_seq_max: 1,
+            },
+            HybridCacheTypes {
+                attention_k_type: config.attention_k_type,
+                attention_v_type: config.attention_v_type,
+                recurrent_r_type: config.recurrent_r_type,
+                recurrent_s_type: config.recurrent_s_type,
+            },
+        );
+        // The template has one recurrent row; the slot-aware decode spec has one per sequence.
+        let one_row_layout = HybridCacheLayout::new(cache_spec.clone())?;
+        let extra_recurrent = (one_row_layout.total_recurrent_r_bytes
+            + one_row_layout.total_recurrent_s_bytes)
+            .checked_mul(max_sequences.saturating_sub(1) as usize)
+            .ok_or_else(|| LlamaError::format("recurrent cache sizing overflow"))?;
+        let cache_bytes = HybridCacheLayout::new(cache_spec)?
+            .total_bytes
+            .checked_add(extra_recurrent)
+            .ok_or_else(|| LlamaError::format("cache sizing overflow"))?;
+        let mut extra = cache_bytes
+            .checked_add(config.extra_activation_bytes)
+            .ok_or_else(|| LlamaError::format("cache allocation overflow"))?;
+        let (weights, shared_cache) = loop {
+            let mut weights = self.plan.full_weights.load_from_mapped_region(
+                &self.model.gguf,
+                extra,
+                mapping.clone(),
+            )?;
+            let shared_cache =
+                allocate_hybrid_shared_cache_tensors(&mut weights.ctx, &weights.tensor_ids, &spec)?;
+            let mut required = self
+                .graphs
+                .shared_runtime
+                .reserve_hybrid_decode_main_buffer_size(
+                    &weights,
+                    &spec,
+                    Some(&shared_cache),
+                    1,
+                    1,
+                )?;
+            if config.prefill_batch_size > 1 {
+                required = required.max(
+                    self.graphs
+                        .shared_runtime
+                        .reserve_hybrid_decode_main_buffer_size(
+                            &weights,
+                            &spec,
+                            Some(&shared_cache),
+                            config
+                                .prefill_batch_size
+                                .saturating_mul(max_sequences as usize),
+                            1,
+                        )?,
+                );
+            }
+            required = required.max(
+                self.graphs
+                    .shared_runtime
+                    .reserve_hybrid_decode_main_buffer_size(
+                        &weights,
+                        &spec,
+                        Some(&shared_cache),
+                        max_sequences as usize,
+                        max_sequences as usize,
+                    )?,
+            );
+            if required <= weights.ctx.mem_size() {
+                break (weights, shared_cache);
+            }
+            extra = extra
+                .checked_add(required - weights.ctx.mem_size())
+                .ok_or_else(|| LlamaError::format("resized graph reserve overflow"))?;
+        };
+        // Captured graphs borrow arena pointers. Drop them before the mutable pointer changes.
+        self.graphs.compiled_by_params.clear();
+        self.graphs
+            .shared_runtime
+            .replace_mutable_buffers(&mut self.graphs.shared_buffers, &weights.ctx)?;
+        let mut embeddings = spec.clone();
+        embeddings.input = ProbeInputKind::Embeddings {
+            hidden_size: self.model.embedding_length()?,
+            input_type: TensorType::F32,
+        };
+        self.weights = weights;
+        self.graphs.shared_cache = shared_cache;
+        self.graphs.hidden_carry = None;
+        self.spec = spec;
+        self.spec_embeddings = embeddings;
+        self.config = config;
+        self.max_context = capacity as usize;
+        self.attention_arena_rows = rows as usize;
+        self.context_extra_bytes = extra;
+        self.token_ids.clear();
+        self.rope_pos_next = 0;
+        self.last_run = None;
+        Ok(())
+    }
+
     /// A slot table matching this session's cache geometry exactly.
     ///
     /// Built here rather than by the caller so the table's bases and the
@@ -725,7 +913,12 @@ impl LlamaSession {
         let mut ranges = Vec::new();
         for ids in self.graphs.shared_cache.recurrent.values() {
             for tensor in [ids.r_cache, ids.s_cache] {
-                ranges.push(state_row_range(&self.weights.ctx, tensor, first, rows_per_slot)?);
+                ranges.push(state_row_range(
+                    &self.weights.ctx,
+                    tensor,
+                    first,
+                    rows_per_slot,
+                )?);
             }
         }
         if let (Some(carry), Some(mtp)) = (self.graphs.hidden_carry, self.mtp) {
@@ -794,8 +987,28 @@ impl LlamaSession {
         rope_start: i64,
         tokens: &[i32],
     ) -> Result<Vec<f32>> {
+        self.prefill_slot_chunk_at_rope_with_outputs(
+            lane, kv_base, state_row, start, rope_start, tokens, true,
+        )
+    }
+
+    /// State-only mode is for intermediate decision chunks; a final chunk must request logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_slot_chunk_at_rope_with_outputs(
+        &mut self,
+        lane: usize,
+        kv_base: usize,
+        state_row: usize,
+        start: usize,
+        rope_start: i64,
+        tokens: &[i32],
+        output_logits: bool,
+    ) -> Result<Vec<f32>> {
+        self.uses_slot_api = true;
         if tokens.is_empty() {
-            return Err(LlamaError::format("a prefill chunk needs at least one token"));
+            return Err(LlamaError::format(
+                "a prefill chunk needs at least one token",
+            ));
         }
         let batch = tokens.len();
         let rope_positions = if rope_start == start as i64 {
@@ -848,6 +1061,9 @@ impl LlamaSession {
         let attention_key_count = window;
         let mut graph_params = SessionGraphParams::greedy(batch, attention_key_count);
         graph_params.attention_key_base = kv_base;
+        if !output_logits {
+            graph_params.kind = SessionGraphKind::MainStateOnly;
+        }
         self.ensure_compiled_graph(graph_params)?;
         let state_row_i32 = i32::try_from(state_row)
             .map_err(|_| LlamaError::format("slot state row does not fit in i32"))?;
@@ -887,8 +1103,15 @@ impl LlamaSession {
                 layout.hidden_write_rows = vec![dump_row; batch];
             }
             layout.rope_positions = rope_positions;
-            compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(tokens), &layout)?
+            compiled.execute_logits_only_with_layout_options(
+                LogitsProbeInput::TokenIds(tokens),
+                &layout,
+                !output_logits,
+            )?
         };
+        if !output_logits {
+            return Ok(Vec::new());
+        }
         let mut rows = split_run_logits(run, 1)?;
         rows.pop()
             .ok_or_else(|| LlamaError::format("prefill chunk produced no logits"))
@@ -932,6 +1155,33 @@ impl LlamaSession {
         tokens_w: usize,
         tokens_h: usize,
     ) -> Result<Vec<f32>> {
+        self.prefill_slot_image_embeddings_chunk(
+            lane,
+            kv_base,
+            state_row,
+            start,
+            rope_pos0,
+            embeddings,
+            tokens_w,
+            tokens_h,
+            0,
+            tokens_w * tokens_h,
+        )
+    }
+    pub fn prefill_slot_image_embeddings_chunk(
+        &mut self,
+        lane: usize,
+        kv_base: usize,
+        state_row: usize,
+        start: usize,
+        rope_pos0: i64,
+        embeddings: &[f32],
+        tokens_w: usize,
+        tokens_h: usize,
+        offset_tokens: usize,
+        count_tokens: usize,
+    ) -> Result<Vec<f32>> {
+        self.uses_slot_api = true;
         let n_tokens = tokens_w * tokens_h;
         if n_tokens == 0 {
             return Err(LlamaError::format("an image span needs at least one token"));
@@ -955,10 +1205,14 @@ impl LlamaSession {
             .unwrap_or(0);
 
         let prefill_batch_size = self.config.prefill_batch_size.max(1);
-        let mut offset = 0usize;
+        let end_tokens = offset_tokens
+            .checked_add(count_tokens)
+            .filter(|end| *end <= n_tokens)
+            .ok_or_else(|| LlamaError::format("image prefill chunk exceeds embedding span"))?;
+        let mut offset = offset_tokens;
         let mut last: Option<Vec<f32>> = None;
-        while offset < n_tokens {
-            let batch = (n_tokens - offset).min(prefill_batch_size);
+        while offset < end_tokens {
+            let batch = (end_tokens - offset).min(prefill_batch_size);
             let chunk_start = start + offset;
             let positions: Vec<i32> = (chunk_start..chunk_start + batch)
                 .map(|position| {
@@ -1037,6 +1291,7 @@ impl LlamaSession {
         plan: &crate::slots::StepPlan,
         tokens: &[i32],
     ) -> Result<Vec<Vec<f32>>> {
+        self.uses_slot_api = true;
         if plan.slots.is_empty() {
             return Err(LlamaError::format("a decode step needs at least one slot"));
         }
@@ -1136,8 +1391,12 @@ impl LlamaSession {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let step = (ids.len() / samples.max(1)).max(1);
         for id in ids.iter().step_by(step) {
-            let Some(tensor) = ctx.tensor(*id) else { continue };
-            let Some(offset) = tensor.data_offset else { continue };
+            let Some(tensor) = ctx.tensor(*id) else {
+                continue;
+            };
+            let Some(offset) = tensor.data_offset else {
+                continue;
+            };
             let len = tensor.nbytes().min(WINDOW);
             if len == 0 {
                 continue;
@@ -1180,7 +1439,9 @@ impl LlamaSession {
         };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for tensor in ctx.tensors() {
-            let Some(offset) = tensor.data_offset else { continue };
+            let Some(offset) = tensor.data_offset else {
+                continue;
+            };
             let len = tensor.nbytes();
             if len == 0 || overlaps_weight(offset, offset + len) {
                 continue;
@@ -1208,7 +1469,9 @@ impl LlamaSession {
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for (index, tensor) in ctx.tensors().iter().enumerate() {
-            let Some(offset) = tensor.data_offset else { continue };
+            let Some(offset) = tensor.data_offset else {
+                continue;
+            };
             let len = tensor.nbytes().min(WINDOW);
             if len == 0 || !seen.insert((offset, len)) {
                 continue;
@@ -1302,18 +1565,28 @@ impl LlamaSession {
         let mut out = Vec::new();
         for (layer, ids) in &self.graphs.shared_cache.attention {
             for (tag, id) in [("k", ids.k_cache), ("v", ids.v_cache)] {
-                let Some(tensor) = ctx.tensor(id) else { continue };
-                let Some(offset) = tensor.data_offset else { continue };
+                let Some(tensor) = ctx.tensor(id) else {
+                    continue;
+                };
+                let Some(offset) = tensor.data_offset else {
+                    continue;
+                };
                 let len = tensor.nb[1].saturating_mul(cache_tokens);
-                let Ok(bytes) = ctx.data_at(offset, len) else { continue };
+                let Ok(bytes) = ctx.data_at(offset, len) else {
+                    continue;
+                };
                 let (sum, max, nans) = stats(bytes, tensor.desc.ty);
                 out.push((format!("attn{}.{}", layer, tag), sum, max, nans));
             }
         }
         for (layer, ids) in &self.graphs.shared_cache.recurrent {
             for (tag, id) in [("r", ids.r_cache), ("s", ids.s_cache)] {
-                let Some(tensor) = ctx.tensor(id) else { continue };
-                let Ok(bytes) = ctx.tensor_data(id) else { continue };
+                let Some(tensor) = ctx.tensor(id) else {
+                    continue;
+                };
+                let Ok(bytes) = ctx.tensor_data(id) else {
+                    continue;
+                };
                 let (sum, max, nans) = stats(bytes, tensor.desc.ty);
                 out.push((format!("recur{}.{}", layer, tag), sum, max, nans));
             }
@@ -1511,39 +1784,43 @@ impl LlamaSession {
         };
         // The template sizes every cache at `config.max_sequences`; the extra
         // recurrent checkpoint rows and the hidden carry are on top of that.
-        if let (Some(template), true) = (plan.hybrid_cache.as_ref(), draft_max > 0) {
+        if let Some(template) = plan.hybrid_cache.as_ref() {
             let extra_rows = u64::from(recurrent_rows.saturating_sub(cache_shape.n_seq_max));
             let per_row = ggml_row_size_for_type(
                 config.recurrent_r_type,
-                i64::try_from(template.recurrent_r_width).map_err(|_| {
-                    LlamaError::format("recurrent r width does not fit in i64")
-                })?,
+                i64::try_from(template.recurrent_r_width)
+                    .map_err(|_| LlamaError::format("recurrent r width does not fit in i64"))?,
             )
             .map_err(LlamaError::format)?
                 + ggml_row_size_for_type(
                     config.recurrent_s_type,
-                    i64::try_from(template.recurrent_s_width).map_err(|_| {
-                        LlamaError::format("recurrent s width does not fit in i64")
-                    })?,
+                    i64::try_from(template.recurrent_s_width)
+                        .map_err(|_| LlamaError::format("recurrent s width does not fit in i64"))?,
                 )
                 .map_err(LlamaError::format)?;
             cache_bytes = cache_bytes
                 .checked_add(
                     per_row
                         .checked_mul(template.recurrent_layers.len())
-                        .and_then(|v| usize::try_from(extra_rows).ok().and_then(|r| v.checked_mul(r)))
+                        .and_then(|v| {
+                            usize::try_from(extra_rows)
+                                .ok()
+                                .and_then(|r| v.checked_mul(r))
+                        })
                         .ok_or_else(|| {
                             LlamaError::format("overflow sizing recurrent checkpoint rows")
                         })?,
                 )
                 .ok_or_else(|| LlamaError::format("overflow sizing recurrent checkpoint rows"))?;
-            cache_bytes = cache_bytes
-                .checked_add(carry_ring_bytes(
-                    model.embedding_length()?,
-                    carry_ring,
-                    config.max_sequences as usize,
-                )?)
-                .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))?;
+            if draft_max > 0 {
+                cache_bytes = cache_bytes
+                    .checked_add(carry_ring_bytes(
+                        model.embedding_length()?,
+                        carry_ring,
+                        config.max_sequences as usize,
+                    )?)
+                    .ok_or_else(|| LlamaError::format("overflow sizing the mtp hidden carry"))?;
+            }
         }
         let context_extra_bytes = cache_bytes
             .checked_add(config.extra_activation_bytes)
@@ -1559,7 +1836,8 @@ impl LlamaSession {
             carry_ring,
             config.max_sequences as usize,
             context_extra_bytes,
-            prompt_batch_capacity(config.prefill_batch_size, max_context_usize),
+            prompt_batch_capacity(config.prefill_batch_size, max_context_usize)
+                .saturating_mul(config.max_sequences as usize),
             mapping.as_ref(),
             progress,
         )?;
@@ -1589,10 +1867,10 @@ impl LlamaSession {
             draft_vocab,
             config,
             max_context: max_context_usize,
-            attention_arena_rows: usize::try_from(attention_arena_rows).map_err(|_| {
-                LlamaError::format("session attention arena does not fit in usize")
-            })?,
+            attention_arena_rows: usize::try_from(attention_arena_rows)
+                .map_err(|_| LlamaError::format("session attention arena does not fit in usize"))?,
             context_extra_bytes,
+            uses_slot_api: false,
             weights,
             graphs,
             token_ids: Vec::new(),
@@ -1823,6 +2101,19 @@ impl LlamaSession {
         tokens_w: usize,
         tokens_h: usize,
     ) -> Result<()> {
+        self.append_image_embeddings_with_boundary(embeddings, tokens_w, tokens_h, &mut || Ok(()))
+    }
+
+    /// Append one image while checking an operator-supplied boundary around every GPU batch.
+    /// A failed boundary leaves a partial prompt; callers must reset before the next request.
+    pub fn append_image_embeddings_with_boundary(
+        &mut self,
+        embeddings: &[f32],
+        tokens_w: usize,
+        tokens_h: usize,
+        boundary: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.uses_slot_api = true;
         let n_tokens = tokens_w * tokens_h;
         if n_tokens == 0 {
             return Ok(());
@@ -1845,6 +2136,7 @@ impl LlamaSession {
         let prefill_batch_size = self.config.prefill_batch_size.max(1);
         let mut offset = 0usize;
         while offset < n_tokens {
+            boundary()?;
             let batch_size = (n_tokens - offset).min(prefill_batch_size);
             let start = self.token_ids.len();
             let positions = (start..start + batch_size)
@@ -1857,8 +2149,14 @@ impl LlamaSession {
 
             let planes = Self::image_rope_planes(pos0, offset, batch_size, tokens_w)?;
 
-            let graph_params = SessionGraphParams::greedy_embeddings(batch_size, cache_tokens);
+            let attention_key_count = cache_tokens
+                .next_multiple_of(GRAPH_KEY_BUCKET)
+                .min(self.max_context());
+            let graph_params =
+                SessionGraphParams::greedy_embeddings(batch_size, attention_key_count);
             self.ensure_compiled_graph(graph_params)?;
+            let state_row = self.live_state_row();
+            let hidden_write_rows = self.carry_rows_for_positions(start, batch_size);
             let run = {
                 let compiled = self
                     .graphs
@@ -1872,6 +2170,8 @@ impl LlamaSession {
                     &output_ids,
                 )?;
                 layout.rope_positions = Some(planes);
+                layout.recurrent_state_rows = vec![state_row];
+                layout.hidden_write_rows = hidden_write_rows;
                 if compiled.decode().input_recurrent_state_rows.is_none() {
                     layout.recurrent_state_rows.clear();
                 }
@@ -1887,6 +2187,7 @@ impl LlamaSession {
                 .extend(std::iter::repeat(pad_token).take(batch_size));
             self.last_run = Some(collapse_last_token_run(run)?);
             offset += batch_size;
+            boundary()?;
         }
         self.rope_pos_next = pos0 + tokens_w.max(tokens_h) as i64;
         Ok(())
@@ -1906,7 +2207,7 @@ impl LlamaSession {
                 self.graphs.evict_graphs_except(params);
             }
             let spec = match params.kind {
-                SessionGraphKind::Main => &self.spec,
+                SessionGraphKind::Main | SessionGraphKind::MainStateOnly => &self.spec,
                 SessionGraphKind::MainEmbeddings => &self.spec_embeddings,
                 SessionGraphKind::MainVerify => self.spec_verify.as_ref().ok_or_else(|| {
                     LlamaError::format("speculative verify graph requested without an MTP spec")
@@ -1926,13 +2227,17 @@ impl LlamaSession {
                 params.attention_key_count,
                 params.n_seqs,
             ) {
-                Ok(compiled) => {
+                Ok(mut compiled) => {
+                    if params.kind == SessionGraphKind::MainStateOnly {
+                        compiled.omit_intermediate_outputs()?;
+                    }
                     self.graphs.insert_graph(params, compiled);
                     return Ok(());
                 }
                 Err(err)
                     if attempt < MAX_GRAPH_RESERVE_RETRIES
                         && should_retry_graph_reserve(&err)
+                        && !self.uses_slot_api
                         && self.token_ids.is_empty()
                         && self.last_run.is_none() =>
                 {
@@ -1951,7 +2256,8 @@ impl LlamaSession {
                         self.mtp.map(|mtp| mtp.carry_ring).unwrap_or(0),
                         self.config.max_sequences as usize,
                         self.context_extra_bytes,
-                        prompt_batch_capacity(self.config.prefill_batch_size, self.max_context),
+                        prompt_batch_capacity(self.config.prefill_batch_size, self.max_context)
+                            .saturating_mul(self.slot_count()),
                         self.weights.ctx.ro_region(),
                         &mut |_, _| {},
                     )?;
@@ -2061,8 +2367,7 @@ impl LlamaSamplingParams {
     /// whole path rather than copying a 248320-entry row to subtract nothing
     /// from it.
     fn penalises(&self) -> bool {
-        self.penalty_last_n > 0
-            && (self.presence_penalty != 0.0 || self.frequency_penalty != 0.0)
+        self.penalty_last_n > 0 && (self.presence_penalty != 0.0 || self.frequency_penalty != 0.0)
     }
 }
 
@@ -2136,11 +2441,7 @@ impl LlamaSamplerState {
     /// temperature/top-k/top-p then a draw — so a lane sampled here and a
     /// sequence sampled there make the same choices from the same logits and
     /// the same stream position.
-    pub fn sample_logits(
-        &mut self,
-        logits: &[f32],
-        params: LlamaSamplingParams,
-    ) -> Result<i32> {
+    pub fn sample_logits(&mut self, logits: &[f32], params: LlamaSamplingParams) -> Result<i32> {
         let token = if params.is_greedy() {
             // Greedy is penalised too. A temperature-zero loop is the worst
             // kind — nothing random can ever break it — so the one path that
@@ -2233,7 +2534,8 @@ fn sampling_probabilities(
     // cap, fall back to the exact full ranking.
     const CANDIDATE_CAP: usize = 1024;
     let mut order: Vec<u32> = (0..probs.len() as u32).collect();
-    let by_prob = |probs: &[f32], a: &u32, b: &u32| probs[*b as usize].total_cmp(&probs[*a as usize]);
+    let by_prob =
+        |probs: &[f32], a: &u32, b: &u32| probs[*b as usize].total_cmp(&probs[*a as usize]);
     let mut keep = if params.top_k > 0 {
         params.top_k.min(probs.len())
     } else {
@@ -2253,7 +2555,13 @@ fn sampling_probabilities(
         order.truncate(keep);
     }
     order.sort_unstable_by(|a, b| by_prob(&probs, a, b));
-    if capped && order.iter().map(|token| probs[*token as usize]).sum::<f32>() < top_p {
+    if capped
+        && order
+            .iter()
+            .map(|token| probs[*token as usize])
+            .sum::<f32>()
+            < top_p
+    {
         // The nucleus is wider than the cap — redo exactly.
         order = (0..probs.len() as u32).collect();
         order.sort_unstable_by(|a, b| by_prob(&probs, a, b));
@@ -2712,8 +3020,9 @@ impl LlamaSession {
         });
 
         if let Some(mtp) = self.mtp.as_mut() {
-            mtp.state_row = i32::try_from(commit)
-                .map_err(|_| LlamaError::format("speculative checkpoint row does not fit in i32"))?;
+            mtp.state_row = i32::try_from(commit).map_err(|_| {
+                LlamaError::format("speculative checkpoint row does not fit in i32")
+            })?;
             mtp.drafted += drafts.len() as u64;
             mtp.accepted += accepted as u64;
             mtp.rounds += 1;
@@ -2846,8 +3155,9 @@ impl LlamaSession {
         });
 
         if let Some(mtp) = self.mtp.as_mut() {
-            mtp.state_row = i32::try_from(commit)
-                .map_err(|_| LlamaError::format("speculative checkpoint row does not fit in i32"))?;
+            mtp.state_row = i32::try_from(commit).map_err(|_| {
+                LlamaError::format("speculative checkpoint row does not fit in i32")
+            })?;
             mtp.drafted += drafts.len() as u64;
             mtp.accepted += accepted as u64;
             mtp.rounds += 1;
@@ -2874,9 +3184,8 @@ impl LlamaSession {
     fn draft_token(&self, draft_id: i32) -> Result<i32> {
         match self.draft_vocab.as_ref() {
             Some(vocab) => {
-                let index = usize::try_from(draft_id).map_err(|_| {
-                    LlamaError::format("draft head index does not fit in usize")
-                })?;
+                let index = usize::try_from(draft_id)
+                    .map_err(|_| LlamaError::format("draft head index does not fit in usize"))?;
                 vocab.real_token(index)
             }
             None => Ok(draft_id),
@@ -2936,20 +3245,18 @@ impl LlamaSession {
             .ok_or_else(|| LlamaError::format("compiled mtp graph params were not cached"))?;
         let positions = [i32::try_from(position)
             .map_err(|_| LlamaError::format("draft position does not fit in i32"))?];
-        let mut layout =
-            HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
-                &positions,
-                cache_tokens,
-                &[0],
-            )?;
+        let mut layout = HybridDecodeBatchLayout::from_contiguous_positions_and_outputs(
+            &positions,
+            cache_tokens,
+            &[0],
+        )?;
         layout.recurrent_state_rows.clear();
         layout.hidden_read_rows = vec![read_row];
         layout.hidden_write_rows = vec![scratch_row];
-        let run =
-            compiled.execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&[token]), &layout)?;
+        let run = compiled
+            .execute_logits_only_with_layout(LogitsProbeInput::TokenIds(&[token]), &layout)?;
         Ok(run.logits)
     }
-
 
     /// The verify forward: `tokens.len()` positions, logits for every one.
     fn run_verify_batch(&mut self, tokens: &[i32]) -> Result<HybridDecodeRun> {
@@ -2958,7 +3265,9 @@ impl LlamaSession {
             .ok_or_else(|| LlamaError::format("verify batch without an MTP head"))?;
         let batch_size = tokens.len();
         if batch_size == 0 {
-            return Err(LlamaError::format("a verify batch needs at least one token"));
+            return Err(LlamaError::format(
+                "a verify batch needs at least one token",
+            ));
         }
         self.ensure_capacity(batch_size)?;
         // ONE verify implementation, driven here as a single lane.
@@ -3028,7 +3337,9 @@ impl LlamaSession {
             .mtp
             .ok_or_else(|| LlamaError::format("mtp prefill without an MTP head"))?;
         let start = mtp.mtp_filled;
-        let chunk = MTP_PREFILL_CHUNK.min(mtp.carry_ring.saturating_sub(1)).max(1);
+        let chunk = MTP_PREFILL_CHUNK
+            .min(mtp.carry_ring.saturating_sub(1))
+            .max(1);
         let end = (start + chunk).min(self.token_ids.len());
         let batch_size = end - start;
         let tokens = self.token_ids[start..end].to_vec();
@@ -3424,7 +3735,9 @@ impl LlamaSession {
         }
         let started = std::time::Instant::now();
         while filled < lane.fill {
-            let chunk = MTP_PREFILL_CHUNK.min(mtp.carry_ring.saturating_sub(1)).max(1);
+            let chunk = MTP_PREFILL_CHUNK
+                .min(mtp.carry_ring.saturating_sub(1))
+                .max(1);
             let end = (filled + chunk).min(lane.fill);
             self.run_slot_draft_prefill_chunk(lane, filled, end)?;
             filled = end;
@@ -3457,9 +3770,8 @@ impl LlamaSession {
             .collect::<Result<Vec<_>>>()?;
         let write_indices: Vec<i32> = (start..end)
             .map(|position| {
-                i32::try_from(lane.kv_base + position).map_err(|_| {
-                    LlamaError::format("draft catch-up cache row does not fit in i32")
-                })
+                i32::try_from(lane.kv_base + position)
+                    .map_err(|_| LlamaError::format("draft catch-up cache row does not fit in i32"))
             })
             .collect::<Result<Vec<_>>>()?;
         // Row `i` consumes the model's hidden at `i - 1`; the lane's first
@@ -3604,20 +3916,17 @@ impl LlamaSession {
         let mut hidden_write_rows = Vec::with_capacity(n_tokens);
         for lane in lanes {
             for offset in 0..per_lane {
-                positions.push(i32::try_from(lane.fill + offset).map_err(|_| {
-                    LlamaError::format("verify position does not fit in i32")
-                })?);
+                positions.push(
+                    i32::try_from(lane.fill + offset)
+                        .map_err(|_| LlamaError::format("verify position does not fit in i32"))?,
+                );
                 write_indices.push(
-                    i32::try_from(lane.kv_base + lane.fill + offset).map_err(|_| {
-                        LlamaError::format("verify cache row does not fit in i32")
-                    })?,
+                    i32::try_from(lane.kv_base + lane.fill + offset)
+                        .map_err(|_| LlamaError::format("verify cache row does not fit in i32"))?,
                 );
             }
-            hidden_write_rows.extend(self.carry_rows_for_lane_positions(
-                lane.lane,
-                lane.fill,
-                per_lane,
-            ));
+            hidden_write_rows
+                .extend(self.carry_rows_for_lane_positions(lane.lane, lane.fill, per_lane));
         }
         let resume: Vec<i32> = lanes
             .iter()
@@ -3780,7 +4089,11 @@ fn build_runtime_state(
         // may reopen the path; only that path allows owned-arena fallback.
         progress("load llm mmap", 0.130);
         let mapped_weights = if let Some(region) = mapping {
-            Some(plan.full_weights.load_from_mapped_region(&model.gguf, extra_bytes, region.clone())?)
+            Some(plan.full_weights.load_from_mapped_region(
+                &model.gguf,
+                extra_bytes,
+                region.clone(),
+            )?)
         } else {
             plan.full_weights.map_and_load(&model.gguf, extra_bytes)
         };
@@ -3792,10 +4105,7 @@ fn build_runtime_state(
             // big it is; the read itself is one bulk call, so this is the
             // finest honest granularity without reaching into the reader.
             None => {
-                progress(
-                    &format!("load llm read ({weight_gb:.1}GB)"),
-                    0.135,
-                );
+                progress(&format!("load llm read ({weight_gb:.1}GB)"), 0.135);
                 plan.full_weights
                     .allocate_and_load_with_extra(&model.gguf, extra_bytes)?
             }
@@ -3815,9 +4125,10 @@ fn build_runtime_state(
                 allocate_hybrid_shared_cache_tensors(&mut weights.ctx, &weights.tensor_ids, mtp)?;
             shared_cache.attention.extend(mtp_cache.attention);
             shared_cache.recurrent.extend(mtp_cache.recurrent);
-            let carry_spec = mtp.hidden_carry.as_ref().ok_or_else(|| {
-                LlamaError::format("mtp decode spec is missing its hidden carry")
-            })?;
+            let carry_spec = mtp
+                .hidden_carry
+                .as_ref()
+                .ok_or_else(|| LlamaError::format("mtp decode spec is missing its hidden carry"))?;
             let carry = weights
                 .ctx
                 .new_named_tensor(
@@ -3826,9 +4137,9 @@ fn build_runtime_state(
                     2,
                     &[
                         i64::from(carry_spec.hidden_size),
-                        i64::try_from(carry_rows_total(carry_ring, carry_lanes)).map_err(
-                            |_| LlamaError::format("mtp carry ring does not fit in i64"),
-                        )?,
+                        i64::try_from(carry_rows_total(carry_ring, carry_lanes)).map_err(|_| {
+                            LlamaError::format("mtp carry ring does not fit in i64")
+                        })?,
                     ],
                     crate::BufferUsage::State,
                 )
@@ -3848,8 +4159,13 @@ fn build_runtime_state(
         // counted so the second one visibly follows the first.
         let reserve_passes = if prompt_batch_capacity > 1 { 2 } else { 1 };
         progress(&format!("load llm reserve 1/{reserve_passes}"), 0.150);
-        let mut required_main_buffer_size = shared_runtime
-            .reserve_hybrid_decode_main_buffer_size(&weights, spec, Some(&shared_cache), 1, 1)?;
+        let mut required_main_buffer_size = shared_runtime.reserve_hybrid_decode_main_buffer_size(
+            &weights,
+            spec,
+            Some(&shared_cache),
+            1,
+            1,
+        )?;
         if prompt_batch_capacity > 1 {
             progress(&format!("load llm reserve 2/{reserve_passes}"), 0.165);
             required_main_buffer_size = required_main_buffer_size.max(
@@ -3859,6 +4175,17 @@ fn build_runtime_state(
                     Some(&shared_cache),
                     prompt_batch_capacity,
                     1,
+                )?,
+            );
+        }
+        if carry_lanes > 1 {
+            required_main_buffer_size = required_main_buffer_size.max(
+                shared_runtime.reserve_hybrid_decode_main_buffer_size(
+                    &weights,
+                    spec,
+                    Some(&shared_cache),
+                    carry_lanes,
+                    carry_lanes,
                 )?,
             );
         }
@@ -3883,10 +4210,18 @@ fn build_runtime_state(
         let shared_buffers = shared_runtime.create_context_buffers_with_progress(
             &weights.ctx,
             &mut |done, total| {
-                let denom = if total == 0 { weight_bytes.max(1) } else { total };
+                let denom = if total == 0 {
+                    weight_bytes.max(1)
+                } else {
+                    total
+                };
                 let frac = 0.18 + 0.62 * (done as f64 / denom as f64).clamp(0.0, 1.0);
                 progress(
-                    &format!("load llm gguf ({:.1}/{:.1}GB)", done as f64 / 1e9, gb.max(0.1)),
+                    &format!(
+                        "load llm gguf ({:.1}/{:.1}GB)",
+                        done as f64 / 1e9,
+                        gb.max(0.1)
+                    ),
                     frac,
                 );
             },
@@ -4256,7 +4591,10 @@ mod tests {
             ..params(1.0, 1.0, 0)
         };
         let plain = sampling_probabilities(&logits, penalised, &[]).unwrap();
-        assert!(plain[3] > 0.85, "token 3 dominates before any penalty: {plain:?}");
+        assert!(
+            plain[3] > 0.85,
+            "token 3 dominates before any penalty: {plain:?}"
+        );
 
         // Token 3 five times over: presence once, frequency five times.
         let looped = [3i32, 3, 3, 3, 3];
@@ -4398,6 +4736,23 @@ mod tests {
         // The chunk's h/w sections are the tail of the whole span's.
         assert_eq!(&second[3..6], &whole[9..12], "h section");
         assert_eq!(&second[6..9], &whole[15..18], "w section");
+    }
+
+    #[test]
+    fn image_chunk_crosses_grid_row_with_independent_spatial_positions() {
+        // A merged grid 4 columns by 2 rows starts at rope position 11. This four-token
+        // chunk begins at column 2 and crosses into the next row. Linear KV slots would be
+        // 2,3,4,5; M-RoPE must instead retain the image's constant temporal coordinate and
+        // spatial coordinates (0,2),(0,3),(1,0),(1,1), with the common starting offset.
+        assert_eq!(
+            LlamaSession::image_rope_planes(11, 2, 4, 4).unwrap(),
+            vec![
+                11, 11, 11, 11, // temporal coordinate, independent of linear token index
+                11, 11, 12, 12, // row advances at the whole-image boundary
+                13, 14, 11, 12, // column wraps at that same boundary
+                0, 0, 0, 0, // unused plane
+            ]
+        );
     }
 
     #[test]

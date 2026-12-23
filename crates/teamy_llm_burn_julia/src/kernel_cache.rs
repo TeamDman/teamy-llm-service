@@ -21,17 +21,17 @@ pub(crate) fn initialize(
     identity: &CudaRuntimeIdentity,
     cancellation: &CancellationToken,
 ) -> eyre::Result<()> {
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let _initialization = CACHE_INIT
         .lock()
         .map_err(|_| eyre::eyre!("Julia cache initialization lock poisoned"))?;
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     if CACHE_LEASE.get().is_none() {
         let lease = match configure(identity, cancellation) {
             Ok(lease) => lease,
             Err(error) => {
                 // A cancelled setup must remain retryable in a resident process.
-                cancellation.bail_if_cancelled()?;
+                crate::bail_if_cancelled(cancellation)?;
                 let mut state = CubeClRuntimeConfig::storage().lock();
                 if state.is_none() {
                     // Do not fall through to CubeCL's current-directory configuration discovery.
@@ -45,7 +45,7 @@ pub(crate) fn initialize(
         // if cancellation arrived immediately after that successful publication.
         let _ = CACHE_LEASE.set(lease);
     }
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let state = CubeClRuntimeConfig::storage().lock();
     ensure!(
         CACHE_LEASE.get().is_some_and(Option::is_some)
@@ -70,7 +70,7 @@ fn configure(
         tracing::debug!("CubeCL configuration already initialized with persistence disabled");
         return Ok(None);
     }
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let mut digest = Sha256::new();
     digest.update(b"teamy-julia-cubecl-cache-v2-cubin-fp32-simpleunit");
     hash_file(&mut digest, &std::env::current_exe()?, cancellation)?;
@@ -107,7 +107,7 @@ fn configure(
     lease
         .try_lock()
         .wrap_err("Another process owns the Julia kernel cache")?;
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     let mut state = CubeClRuntimeConfig::storage().lock();
     if let Some(config) = state.as_ref() {
         ensure!(
@@ -139,7 +139,7 @@ fn hash_file(
     let mut buffer = [0; 64 * 1024];
     let mut read_bytes = 0_u64;
     loop {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -174,7 +174,7 @@ fn hash_headers(
     let mut entries = 0;
     let mut total_bytes = 0_u64;
     while let Some(directory) = pending.pop() {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             entries += 1;
@@ -203,7 +203,7 @@ fn hash_headers(
     }
     files.sort();
     for file in files {
-        cancellation.bail_if_cancelled()?;
+        crate::bail_if_cancelled(cancellation)?;
         hash_path(digest, &file);
         hash_file(digest, &file, cancellation)?;
     }

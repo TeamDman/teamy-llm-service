@@ -31,7 +31,15 @@ impl ModelPrepareCli {
         self,
         service: &TeamyLlmService,
         output: Option<OutputFormat>,
-    ) -> Result<()> {
+    ) -> Result<crate::cli::cli_output::CliOutput> {
+        let elapsed_duration_warn_threshold = None /* Model downloads/exports depend on unbounded artifact size and network work. */;
+        self.run(service, output).await?;
+        Ok(crate::cli::cli_output::CliOutput::none(
+            elapsed_duration_warn_threshold,
+        ))
+    }
+
+    async fn run(self, service: &TeamyLlmService, output: Option<OutputFormat>) -> Result<()> {
         let mut request = default_prepare_request(self.model);
         request.overwrite = self.overwrite;
         request.include_mmproj = self.with_mmproj;

@@ -56,7 +56,8 @@ fn main() {
         let stop = stop.clone();
         let small_started = small_started.clone();
         std::thread::spawn(move || -> Result<usize, String> {
-            let model = LlamaModel::load(std::path::Path::new(SMALL_MODEL)).map_err(|e| e.to_string())?;
+            let model =
+                LlamaModel::load(std::path::Path::new(SMALL_MODEL)).map_err(|e| e.to_string())?;
             let vocab = LlamaVocab::from_model(&model).map_err(|e| e.to_string())?;
             let mut rounds = 0usize;
             while !stop.load(Ordering::Relaxed) {
@@ -72,9 +73,7 @@ fn main() {
                     .tokenize(SMALL_PROMPT, true, true)
                     .map_err(|e| e.to_string())?;
                 session.append_tokens(&tokens).map_err(|e| e.to_string())?;
-                let _ = session
-                    .continue_greedy(16)
-                    .map_err(|e| e.to_string())?;
+                let _ = session.continue_greedy(16).map_err(|e| e.to_string())?;
                 small_started.store(true, Ordering::Relaxed);
                 rounds += 1;
             }
@@ -95,7 +94,10 @@ fn main() {
         rx.recv().unwrap().expect("concurrent big-model run failed")
     };
     stop.store(true, Ordering::Relaxed);
-    let rounds = small_thread.join().unwrap().expect("small-model loop failed");
+    let rounds = small_thread
+        .join()
+        .unwrap()
+        .expect("small-model loop failed");
     println!("concurrent 9B tokens: {:?}", concurrent);
     println!("small-model rounds completed: {}", rounds);
 

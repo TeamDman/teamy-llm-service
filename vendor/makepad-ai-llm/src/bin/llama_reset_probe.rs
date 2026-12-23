@@ -85,7 +85,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("DIVERGE {n1} (offset {off} len {len})");
             }
         }
-        println!("{diffs} cache tensors diverge between identical prefills (of {})", s1.len());
+        println!(
+            "{diffs} cache tensors diverge between identical prefills (of {})",
+            s1.len()
+        );
         return Ok(());
     }
     // `hammer N`: N times (reset + prefill + 1 greedy step), count distinct
@@ -124,7 +127,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // 1. chat -> plain reset -> chat: identical streams required.
     let a = decode_run(&mut session, &vocab, CHAT_PROMPT, 32, "chat A")?;
     let w1 = session.debug_weights_fingerprint(16)?;
-    println!("weights fingerprint after chatA: {w1:016x} (changed={})", w1 != w0);
+    println!(
+        "weights fingerprint after chatA: {w1:016x} (changed={})",
+        w1 != w0
+    );
     session.reset()?;
     let b = decode_run(&mut session, &vocab, CHAT_PROMPT, 32, "chat B")?;
     println!("chat A ({} tok): {:?}", a.len(), &a);
@@ -151,9 +157,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // 2. long expand -> reset -> chat: must still match the clean chat run.
     session.reset()?;
     let e = decode_run(&mut session, &vocab, LONG_PROMPT, 128, "expand1")?;
-    println!("expand1 ({} tok) text: {:?}", e.len(), vocab.decode_tokens(&e)?);
+    println!(
+        "expand1 ({} tok) text: {:?}",
+        e.len(),
+        vocab.decode_tokens(&e)?
+    );
     let w2 = session.debug_weights_fingerprint(16)?;
-    println!("weights fingerprint after expand: {w2:016x} (changed={})", w2 != w0);
+    println!(
+        "weights fingerprint after expand: {w2:016x} (changed={})",
+        w2 != w0
+    );
     session.reset()?;
     let c = decode_run(&mut session, &vocab, CHAT_PROMPT, 32, "chat C")?;
     println!("chat C ({} tok): {:?}", c.len(), &c);
@@ -173,7 +186,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         failures += 1;
         println!("FAIL expand->reset->expand DIVERGED");
-        println!("expand2 ({} tok) text: {:?}", e2.len(), vocab.decode_tokens(&e2)?);
+        println!(
+            "expand2 ({} tok) text: {:?}",
+            e2.len(),
+            vocab.decode_tokens(&e2)?
+        );
     }
 
     // 4. Name the leaking buffers: snapshot every tensor right after two

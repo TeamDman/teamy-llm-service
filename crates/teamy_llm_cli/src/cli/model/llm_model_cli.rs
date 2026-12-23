@@ -30,7 +30,7 @@ impl ModelCli {
         self,
         service: &TeamyLlmService,
         output: Option<OutputFormat>,
-    ) -> Result<()> {
+    ) -> Result<crate::cli::cli_output::CliOutput> {
         match self.command {
             ModelCommand::List(args) => args.invoke(service, output),
             ModelCommand::Show(args) => args.invoke(service, output),

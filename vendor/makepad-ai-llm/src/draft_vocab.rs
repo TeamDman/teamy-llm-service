@@ -81,11 +81,15 @@ impl DraftVocab {
         align: usize,
     ) -> Result<Self> {
         if counts.is_empty() {
-            return Err(LlamaError::format("draft vocabulary needs a non-empty corpus histogram"));
+            return Err(LlamaError::format(
+                "draft vocabulary needs a non-empty corpus histogram",
+            ));
         }
         let total: u64 = counts.iter().sum();
         if total == 0 {
-            return Err(LlamaError::format("draft vocabulary corpus counted zero tokens"));
+            return Err(LlamaError::format(
+                "draft vocabulary corpus counted zero tokens",
+            ));
         }
         let target = target_coverage.clamp(0.0, 1.0);
 
@@ -102,10 +106,7 @@ impl DraftVocab {
                 kept.insert(token);
             }
         }
-        let mut covered: u64 = kept
-            .iter()
-            .map(|token| counts[*token as usize])
-            .sum();
+        let mut covered: u64 = kept.iter().map(|token| counts[*token as usize]).sum();
         let mut cursor = 0usize;
         while (covered as f64) < target * total as f64 && cursor < order.len() {
             let token = order[cursor] as i32;
@@ -164,7 +165,9 @@ impl DraftVocab {
             ])
         };
         if u32_at(0) != MAGIC {
-            return Err(LlamaError::format("draft vocabulary sidecar has a bad magic"));
+            return Err(LlamaError::format(
+                "draft vocabulary sidecar has a bad magic",
+            ));
         }
         let version = u32_at(4);
         if version != VERSION {

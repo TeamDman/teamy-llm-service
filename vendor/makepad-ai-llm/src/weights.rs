@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use crate::{
-    ggml_pad, BufferUsage, Context, InitParams, MappedRegion, TensorId, GGML_MEM_ALIGN,
+    ggml_pad, BufferUsage, Context, InitParams, MappedRegion, TensorId, TensorType, GGML_MEM_ALIGN,
 };
 
 use makepad_ai_loader::{read_placed, Placement};
@@ -75,6 +77,74 @@ impl GgufWeightLayout {
 
     pub fn allocate_and_load(&self, gguf: &GgufFile) -> Result<LoadedGgufWeights> {
         self.allocate_and_load_with_extra(gguf, 0)
+    }
+
+    /// Expand BF16 weights losslessly into one final F32 arena for backends without
+    /// BF16 tensor support. Other tensor formats retain their original representation.
+    /// The source GGUF is unchanged; preparation uses only a bounded 1 MiB read buffer.
+    pub fn allocate_and_load_bf16_as_f32(&self, gguf: &GgufFile) -> Result<LoadedGgufWeights> {
+        let expanded = Self::from_tensors(
+            self.tensors
+                .iter()
+                .map(expand_bf16_descriptor)
+                .collect::<Result<Vec<_>>>()?,
+        )?;
+        let mut loaded = expanded.allocate_context()?;
+        let mut source = File::open(&gguf.path)?;
+        let mut scratch = vec![0u8; 1024 * 1024];
+        let mut expanded_tensors = 0usize;
+        for original in &self.tensors {
+            let tensor_id = loaded.require_tensor_id(&original.name)?;
+            let entry = loaded
+                .ctx
+                .tensor(tensor_id)
+                .ok_or_else(|| LlamaError::format("expanded tensor id is invalid"))?;
+            let offset = entry
+                .data_offset
+                .ok_or_else(|| LlamaError::format("expanded tensor has no arena offset"))?;
+            let destination_len = entry.nbytes();
+            let source_len = usize::try_from(original.size_bytes)
+                .map_err(|_| LlamaError::format("source tensor size does not fit in usize"))?;
+            let file_offset = original.absolute_offset(gguf.data_offset)?;
+            let file_end = file_offset
+                .checked_add(original.size_bytes)
+                .ok_or_else(|| LlamaError::format("source tensor range overflow"))?;
+            if file_end > gguf.file_size {
+                return Err(LlamaError::format("source tensor exceeds GGUF file size"));
+            }
+            source.seek(SeekFrom::Start(file_offset))?;
+            let destination = loaded
+                .ctx
+                .data_at_mut(offset, destination_len)
+                .map_err(LlamaError::format)?;
+            if original.tensor_type == TensorType::BF16 {
+                if source_len % 2 != 0 || source_len.checked_mul(2) != Some(destination_len) {
+                    return Err(LlamaError::format("BF16 expansion tensor size mismatch"));
+                }
+                let mut read_bytes = 0usize;
+                while read_bytes < source_len {
+                    let count = scratch.len().min(source_len - read_bytes);
+                    source.read_exact(&mut scratch[..count])?;
+                    expand_bf16_bytes(
+                        &scratch[..count],
+                        &mut destination[read_bytes * 2..(read_bytes + count) * 2],
+                    )?;
+                    read_bytes += count;
+                }
+                expanded_tensors += 1;
+            } else {
+                if source_len != destination_len {
+                    return Err(LlamaError::format("unconverted tensor size mismatch"));
+                }
+                source.read_exact(destination)?;
+            }
+        }
+        tracing::debug!(
+            target: "teamy_llm_makepad_gguf::weights",
+            expanded_tensors, source_bytes = self.total_bytes, resident_bytes = expanded.total_bytes,
+            "BF16 vision weights expanded losslessly to F32 for CUDA"
+        );
+        Ok(loaded)
     }
 
     pub fn allocate_and_load_with_extra(
@@ -163,7 +233,9 @@ impl GgufWeightLayout {
         region: Arc<MappedRegion>,
     ) -> Result<LoadedGgufWeights> {
         if u64::try_from(region.len()).ok() != Some(gguf.file_size) {
-            return Err(LlamaError::format("mapped weight view length differs from parsed GGUF"));
+            return Err(LlamaError::format(
+                "mapped weight view length differs from parsed GGUF",
+            ));
         }
 
         // Lazy page-in makes the load look instant and hands the bill to
@@ -203,6 +275,75 @@ impl GgufWeightLayout {
             tensor_ids.insert(tensor.name.clone(), id);
         }
         Ok(LoadedGgufWeights { ctx, tensor_ids })
+    }
+}
+
+fn expand_bf16_descriptor(original: &GgufTensorInfo) -> Result<GgufTensorInfo> {
+    let mut expanded = original.clone();
+    if expanded.tensor_type == TensorType::BF16 {
+        expanded.tensor_type = TensorType::F32;
+        expanded.size_bytes = expanded
+            .size_bytes
+            .checked_mul(2)
+            .ok_or_else(|| LlamaError::format("BF16 expansion size overflow"))?;
+    }
+    Ok(expanded)
+}
+
+fn expand_bf16_bytes(source: &[u8], destination: &mut [u8]) -> Result<()> {
+    if source.len() % 2 != 0 || source.len().checked_mul(2) != Some(destination.len()) {
+        return Err(LlamaError::format("BF16 expansion byte length mismatch"));
+    }
+    for (input, output) in source.chunks_exact(2).zip(destination.chunks_exact_mut(4)) {
+        // BF16 is exactly the high 16 bits of IEEE F32, including infinities,
+        // signed zero and NaN payloads. No rounding or F16 intermediate is used.
+        let bits = u32::from(u16::from_le_bytes([input[0], input[1]])) << 16;
+        output.copy_from_slice(&bits.to_ne_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod bf16_expansion_tests {
+    use super::*;
+
+    #[test]
+    fn every_bf16_bit_pattern_expands_without_rounding() {
+        let source: Vec<u8> = (0u16..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        let mut destination = vec![0u8; source.len() * 2];
+        expand_bf16_bytes(&source, &mut destination).unwrap();
+        for (bits, output) in (0u16..=u16::MAX).zip(destination.chunks_exact(4)) {
+            assert_eq!(
+                u32::from_ne_bytes(output.try_into().unwrap()),
+                u32::from(bits) << 16
+            );
+        }
+        // BF16's range is wider than F16; expansion must preserve these finite values.
+        assert_eq!(f32::from_bits(0x4780_0000), 65536.0);
+        assert!(f32::from_bits(0x7f7f_0000).is_finite());
+    }
+
+    #[test]
+    fn descriptors_expand_only_bf16_and_retain_shape_and_source_offset() {
+        let original = GgufTensorInfo {
+            name: "vision.weight".into(),
+            dimensions: vec![4, 2],
+            tensor_type: TensorType::BF16,
+            offset: 128,
+            size_bytes: 16,
+        };
+        let expanded = expand_bf16_descriptor(&original).unwrap();
+        assert_eq!(expanded.tensor_type, TensorType::F32);
+        assert_eq!(expanded.size_bytes, 32);
+        assert_eq!(expanded.dimensions, original.dimensions);
+        assert_eq!(expanded.offset, 128);
+        let mut f16 = original;
+        f16.tensor_type = TensorType::F16;
+        let preserved = expand_bf16_descriptor(&f16).unwrap();
+        assert_eq!(preserved.tensor_type, TensorType::F16);
+        assert_eq!(preserved.size_bytes, 16);
+        assert!(expand_bf16_bytes(&[0], &mut [0; 2]).is_err());
+        assert!(expand_bf16_bytes(&[0; 2], &mut [0; 3]).is_err());
     }
 }
 

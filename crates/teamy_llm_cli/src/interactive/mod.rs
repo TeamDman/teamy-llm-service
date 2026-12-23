@@ -1,9 +1,10 @@
 //! Persistent, sequential inference with a separate terminal owner.
+mod conversation;
 mod engine;
 mod protocol;
+mod repl;
 mod script;
 pub(crate) mod terminal_output;
-mod tui;
 mod worker;
 
 use crate::cli::{decide::DecideCli, interactive::InteractiveCli};
@@ -18,12 +19,23 @@ pub(crate) async fn run_interactive(
     service: TeamyLlmService,
     cancellation: CancellationToken,
 ) -> Result<()> {
+    let daemon_address = args.execution.endpoint()?;
     args.selection.to_selector()?;
+    if daemon_address.is_some() {
+        ensure!(
+            args.selection.model_dir.is_none(),
+            "interactive --daemon accepts managed --model names, not --model-dir"
+        );
+    }
     ensure!(
         args.max_new_tokens != Some(0),
         "--max-new-tokens must be positive"
     );
     ensure!(args.timeout_ms != Some(0), "--timeout-ms must be positive");
+    ensure!(
+        args.context_tokens != Some(0),
+        "--context-tokens must be positive"
+    );
     if args.decision_provider.is_some()
         || args.decision_model_dir.is_some()
         || args.runtime_library.is_some()
@@ -35,17 +47,16 @@ pub(crate) async fn run_interactive(
     // stay aligned even if another process changes the preference meanwhile;
     // repeated thinking prompts do not reparse a tokenizer for default lookup.
     let model_label = if args.selection.model.is_none() && args.selection.model_dir.is_none() {
-        let selected = service.default_model()?;
-        if args.thinking && args.max_new_tokens.is_none() {
-            args.max_new_tokens = Some(
-                if selected.model_name == teamy_llm_service::ORCA_MODEL_NAME {
-                    512
-                } else {
-                    1024
-                },
-            );
+        let selected = if let Some(address) = daemon_address.as_deref() {
+            crate::cli::daemon_client::default_model_remote(address, cancellation.clone()).await?
+        } else {
+            service.default_model()?
+        };
+        if daemon_address.is_some() {
+            args.selection.model = Some(selected.model_name.clone());
+        } else {
+            args.selection.model_dir = Some(selected.model_dir.into());
         }
-        args.selection.model_dir = Some(selected.model_dir.into());
         Some(format!("{} (default)", selected.model_name))
     } else {
         None
@@ -53,7 +64,7 @@ pub(crate) async fn run_interactive(
     if args.script_file.is_some() {
         script::run_script(args, service, cancellation).await
     } else {
-        tui::run_tui(args, service, cancellation, model_label).await
+        repl::run_repl(args, service, cancellation, model_label).await
     }
 }
 
@@ -72,6 +83,7 @@ fn prompt_request(
         text,
     )?;
     request.context_tokens = args.context_tokens;
+    request.strict = args.strict;
     Ok(request)
 }
 

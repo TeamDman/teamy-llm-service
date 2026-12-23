@@ -276,7 +276,9 @@ fn parse_args(
                 build_draft_vocab = true;
             }
             "--draft-vocab-coverage" => {
-                let value = args.next().ok_or("--draft-vocab-coverage requires a value")?;
+                let value = args
+                    .next()
+                    .ok_or("--draft-vocab-coverage requires a value")?;
                 draft_vocab_coverage = value.to_string_lossy().parse()?;
             }
             "--draft-vocab-text" => {
@@ -288,7 +290,9 @@ fn parse_args(
                 draft_vocab_eval.push(PathBuf::from(value));
             }
             "--spec-determinism-runs" => {
-                let value = args.next().ok_or("--spec-determinism-runs requires a value")?;
+                let value = args
+                    .next()
+                    .ok_or("--spec-determinism-runs requires a value")?;
                 spec_determinism_runs = value.to_string_lossy().parse()?;
             }
             "--prompt-dir" => {
@@ -358,7 +362,6 @@ fn parse_args(
         seed,
     })
 }
-
 
 /// Greedy determinism hammer: N identical runs, speculation off then on. Any
 /// run-to-run difference is a nondeterminism bug, and any base-vs-spec
@@ -513,7 +516,10 @@ impl JsonParser<'_> {
         if self.peek() == Some(b'-') {
             self.position += 1;
         }
-        while matches!(self.peek(), Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) {
+        while matches!(
+            self.peek(),
+            Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+        ) {
             self.position += 1;
         }
         self.position > start
@@ -837,7 +843,10 @@ fn run_build_draft_vocab(
             }
         }
         generated += class_tokens;
-        println!("draft_vocab.corpus.{name}: {class_tokens} tokens over {} runs", args.runs);
+        println!(
+            "draft_vocab.corpus.{name}: {class_tokens} tokens over {} runs",
+            args.runs
+        );
     }
 
     // A draft head that cannot propose the stop tokens turns every end of turn
@@ -1003,7 +1012,16 @@ fn run_spec_gate(
         .unwrap_or(prompt_token_ids.len() + args.max_new_tokens + 16)
         .max(256);
 
-    let run = |spec_draft_max: usize| -> Result<(Vec<i32>, String, Vec<f32>, Option<makepad_ai_llm::SpeculativeStats>, f64), Box<dyn std::error::Error>> {
+    let run = |spec_draft_max: usize| -> Result<
+        (
+            Vec<i32>,
+            String,
+            Vec<f32>,
+            Option<makepad_ai_llm::SpeculativeStats>,
+            f64,
+        ),
+        Box<dyn std::error::Error>,
+    > {
         let mut session = LlamaSession::from_model(
             model,
             LlamaSessionConfig {
@@ -1044,7 +1062,10 @@ fn run_spec_gate(
     println!("spec_gate.tokens.spec: {}", spec_tokens.len());
     println!("spec_gate.tok_s.base: {:.2}", base_tok_s);
     println!("spec_gate.tok_s.spec: {:.2}", spec_tok_s);
-    println!("spec_gate.speedup: {:.3}x", spec_tok_s / base_tok_s.max(1e-9));
+    println!(
+        "spec_gate.speedup: {:.3}x",
+        spec_tok_s / base_tok_s.max(1e-9)
+    );
     if let Some(stats) = stats {
         println!(
             "spec_gate.acceptance: {:.4} ({}/{} over {} rounds, {:.3} tokens/round)",
@@ -1119,10 +1140,7 @@ fn run_bench(
     // context of just pp+tg (e.g. 21) compiled n_kv=21, hit flash-ext pad
     // at n_q>=20, and page-faulted on M4.
     const OFFICIAL_N_KV_PAD: usize = 256;
-    let max_context = args
-        .max_context
-        .unwrap_or(pp + tg)
-        .max(OFFICIAL_N_KV_PAD);
+    let max_context = args.max_context.unwrap_or(pp + tg).max(OFFICIAL_N_KV_PAD);
     let prefill_batch_size = if args.prefill_batch_size == 1 {
         pp
     } else {

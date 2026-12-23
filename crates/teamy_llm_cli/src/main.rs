@@ -1,3 +1,3 @@
-fn main() -> eyre::Result<()> {
-    teamy_llm_cli::main()
+fn main() -> std::process::ExitCode {
+    teamy_llm_cli::entrypoint()
 }

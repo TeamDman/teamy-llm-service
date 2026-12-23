@@ -8,41 +8,58 @@ use figue as args;
 use std::io::{self, Write};
 use std::time::Instant;
 use teamy_cancellation::CancellationToken;
-use teamy_llm_core::{GenerateEvent, GenerateRequest, GenerateResult, ThinkingMode};
-use teamy_llm_service::{ORCA_MODEL_NAME, TeamyLlmService};
+use teamy_llm_core::{
+    GenerateContent, GenerateContentPart, GenerateEvent, GenerateRequest, GenerateResult,
+    ThinkingMode,
+};
+use teamy_llm_service::TeamyLlmService;
 
 /// Generate text from the local model and stream it to stdout.
 ///
-/// Orca is text-only. --context-tokens sets the total prompt-plus-output capacity.
-/// Named Orca thinking mode defaults to 512 new tokens.
-/// --timeout-ms bounds generation excluding queue/model loading; global
+/// Orca accepts PNG/JPEG images in explicit Liquid templates after --with-mmproj preparation.
+/// --context-tokens sets the total text/image-input plus output capacity.
+/// Generation continues until the model ends its response unless --max-new-tokens is supplied.
+/// --timeout-ms excludes queue/language loading but includes first vision loading; global
 /// --stop-after-duration cooperatively cancels from CLI startup.
 #[derive(Debug, Facet)]
 pub struct PromptCli {
     #[facet(flatten, default)]
     pub selection: ModelSelectionArgs,
-    /// Attach to a resident local:// service instead of loading a model here.
-    /// Requires an explicit --model; connection failure never falls back locally.
-    #[facet(args::named)]
-    pub address: Option<String>,
+    #[facet(flatten, default)]
+    pub execution: crate::cli::daemon_args::DaemonArgs,
     /// Optional text-generation system prompt.
     #[facet(args::named)]
     pub system_prompt: Option<String>,
     /// Enable reasoning; --no-thinking selects the default direct mode.
     #[facet(args::named, default)]
     pub thinking: bool,
-    /// Positive generation limit. Direct default 256; thinking model-dependent.
+    /// Positive generation limit. Omit to continue until the model ends its response.
     #[facet(args::named)]
     pub max_new_tokens: Option<usize>,
-    /// Positive generation timeout excluding model loading and queueing.
+    /// Generation timeout after language loading; includes first vision loading.
     #[facet(args::named)]
     pub timeout_ms: Option<u64>,
     /// Positive total formatted input and output token capacity.
     #[facet(args::named)]
     pub context_tokens: Option<u32>,
+    /// Reject token budgets that exceed model or available memory capacity instead of warning.
+    #[facet(args::named, default)]
+    pub strict: bool,
+    /// Explicit Liquid template; images use {% image "local path.png" %}.
+    #[facet(args::named)]
+    pub template: Option<String>,
+    /// UTF-8 Liquid template file, or - for bounded stdin. Image paths use the invocation directory.
+    #[facet(args::named)]
+    pub template_file: Option<String>,
+    /// Repeat name=value to supply literal text variables; values are never reparsed.
+    #[facet(args::named, default)]
+    pub var: Vec<String>,
+    /// Preview ordered template parts without opening images or loading any model.
+    #[facet(args::named, default)]
+    pub render_only: bool,
     /// Prompt text, or a solitary - for bounded UTF-8 stdin.
     /// Put literal flag-like text after --.
-    #[facet(args::positional)]
+    #[facet(args::positional, default)]
     pub prompt: Vec<String>,
 }
 #[derive(Debug, Facet)]
@@ -54,7 +71,7 @@ struct PromptOutput {
 }
 
 pub fn generation_request(
-    service: &TeamyLlmService,
+    _service: &TeamyLlmService,
     selection: &ModelSelectionArgs,
     system_prompt: Option<String>,
     thinking: bool,
@@ -62,8 +79,32 @@ pub fn generation_request(
     timeout_ms: Option<u64>,
     user_prompt: String,
 ) -> Result<GenerateRequest> {
+    generation_request_with_content(
+        _service,
+        selection,
+        system_prompt,
+        thinking,
+        max_new_tokens,
+        timeout_ms,
+        (user_prompt, None),
+    )
+}
+
+fn generation_request_with_content(
+    _service: &TeamyLlmService,
+    selection: &ModelSelectionArgs,
+    system_prompt: Option<String>,
+    thinking: bool,
+    max_new_tokens: Option<usize>,
+    timeout_ms: Option<u64>,
+    input: (String, Option<GenerateContent>),
+) -> Result<GenerateRequest> {
+    let (user_prompt, user_content) = input;
     ensure!(
-        !user_prompt.is_empty(),
+        !user_prompt.is_empty()
+            || user_content
+                .as_ref()
+                .is_some_and(GenerateContent::contains_images),
         "prompt command requires prompt text"
     );
     ensure!(timeout_ms != Some(0), "--timeout-ms must be at least 1");
@@ -73,81 +114,181 @@ pub fn generation_request(
     } else {
         ThinkingMode::Direct
     };
-    let max_new_tokens = match max_new_tokens {
-        Some(limit) => limit,
-        None if !thinking => 256,
-        None => {
-            let is_orca = match selection.model.as_deref() {
-                Some(name) => name.trim().eq_ignore_ascii_case(ORCA_MODEL_NAME),
-                None if selection.model_dir.is_none() => {
-                    service.default_model()?.model_name == ORCA_MODEL_NAME
-                }
-                None => false,
-            };
-            if is_orca { 512 } else { 1024 }
-        }
-    };
-    ensure!(max_new_tokens > 0, "--max-new-tokens must be at least 1");
+    ensure!(
+        max_new_tokens != Some(0),
+        "--max-new-tokens must be at least 1"
+    );
     Ok(GenerateRequest {
+        conversation: None,
         selector,
         system_prompt,
         user_prompt,
+        user_content,
         thinking_mode,
         max_new_tokens,
         timeout_ms,
         context_tokens: None,
+        strict: false,
     })
 }
 
 impl PromptCli {
+    fn elapsed_duration_warn_threshold(&self) -> Option<std::time::Duration> {
+        // Match acquisition, not the appearance of a dash in literal/template text.
+        let waits_for_stdin = self.template_file.as_deref() == Some("-")
+            || (self.template.is_none()
+                && self.template_file.is_none()
+                && super::prompt_input::uses_stdin(&self.prompt));
+        if waits_for_stdin {
+            None
+        } else if self.render_only {
+            Some(std::time::Duration::from_secs(3))
+        } else {
+            // Completion expectation, not a generation timeout or watchdog.
+            Some(std::time::Duration::from_secs(30).saturating_add(
+                std::time::Duration::from_millis(self.timeout_ms.unwrap_or(60_000)),
+            ))
+        }
+    }
     pub fn into_request(self, service: &TeamyLlmService) -> Result<GenerateRequest> {
+        self.into_request_with_content(service, None)
+    }
+    fn into_request_with_content(
+        self,
+        service: &TeamyLlmService,
+        content: Option<GenerateContent>,
+    ) -> Result<GenerateRequest> {
         ensure!(
             self.context_tokens != Some(0),
             "--context-tokens must be at least 1"
         );
-        let mut request = generation_request(
+        let mut request = generation_request_with_content(
             service,
             &self.selection,
             self.system_prompt,
             self.thinking,
             self.max_new_tokens,
             self.timeout_ms,
-            self.prompt.join(" "),
+            (self.prompt.join(" "), content),
         )?;
         request.context_tokens = self.context_tokens;
+        request.strict = self.strict;
         Ok(request)
     }
-    #[tracing::instrument(name = "llm_prompt", skip_all)]
+    #[tracing::instrument(level = "debug", name = "llm_prompt", skip_all)]
     pub async fn invoke(
+        self,
+        service: &TeamyLlmService,
+        output: Option<OutputFormat>,
+        cancellation: CancellationToken,
+    ) -> Result<crate::cli::cli_output::CliOutput> {
+        let elapsed_duration_warn_threshold = self.elapsed_duration_warn_threshold();
+        self.run(service, output, cancellation).await?;
+        Ok(crate::cli::cli_output::CliOutput::none(
+            elapsed_duration_warn_threshold,
+        ))
+    }
+
+    async fn run(
         mut self,
         service: &TeamyLlmService,
         output: Option<OutputFormat>,
         cancellation: CancellationToken,
     ) -> Result<()> {
         ensure!(
-            output != Some(OutputFormat::Csv),
+            matches!(output, None | Some(OutputFormat::Text | OutputFormat::Json)),
             "prompt supports text or JSON output"
         );
         let requested_at = Instant::now();
-        let address = self.address.take();
-        if let Some(address) = address.as_deref() {
-            crate::cli::serve::validate_local_address(address)?;
+        let address = self.execution.endpoint()?;
+        super::template_input::validate_inputs(
+            &self.prompt,
+            self.template.as_deref(),
+            self.template_file.as_deref(),
+            &self.var,
+            self.render_only,
+        )?;
+        if !self.render_only {
             ensure!(
-                self.selection.model.is_some() && self.selection.model_dir.is_none(),
-                "--address requires an explicit --model and does not accept --model-dir"
+                self.max_new_tokens != Some(0),
+                "--max-new-tokens must be at least 1"
             );
+            ensure!(
+                self.timeout_ms != Some(0),
+                "--timeout-ms must be at least 1"
+            );
+            ensure!(
+                self.context_tokens != Some(0),
+                "--context-tokens must be at least 1"
+            );
+            self.selection.to_selector()?;
+            if address.is_some() {
+                ensure!(
+                    self.selection.model_dir.is_none(),
+                    "daemon prompts use named --model selections; --model-dir is local only"
+                );
+            }
+        }
+        let content = if self.template.is_some() || self.template_file.is_some() {
+            let rendered = super::template_input::render(
+                self.template.take(),
+                self.template_file.take(),
+                &self.var,
+                &cancellation,
+            )
+            .await?;
+            if self.render_only {
+                emit_report(&rendered, output)?;
+                return Ok(());
+            }
+            let base_dir =
+                std::env::current_dir().wrap_err("Cannot resolve invocation directory")?;
+            let content =
+                super::template_input::acquire(rendered, &base_dir, &cancellation).await?;
+            if content.contains_images() {
+                Some(content)
+            } else {
+                self.prompt = vec![
+                    content
+                        .parts
+                        .into_iter()
+                        .map(|part| match part {
+                            GenerateContentPart::Text { text } => text,
+                            GenerateContentPart::Image { .. } => unreachable!("No image parts"),
+                        })
+                        .collect::<String>(),
+                ];
+                None
+            }
+        } else {
+            self.prompt = vec![
+                super::prompt_input::resolve_prompt(
+                    std::mem::take(&mut self.prompt),
+                    &cancellation,
+                )
+                .await?,
+            ];
+            None
+        };
+        if let Some(address) = address.as_deref()
+            && self.selection.model.is_none()
+        {
+            let default =
+                crate::cli::daemon_client::default_model_remote(address, cancellation.clone())
+                    .await?;
+            tracing::debug!(model = %default.model_name, "No --model supplied; using the daemon's configured default. Specify --model for reproducible selection.");
+            self.selection.model = Some(default.model_name);
         }
         ensure!(
             self.context_tokens != Some(0),
             "--context-tokens must be at least 1"
         );
         if self.selection.model.is_none() && self.selection.model_dir.is_none() {
-            tracing::warn!(
+            tracing::debug!(
                 "No --model supplied; using the configured default. Specify --model for reproducible selection. Run `teamy-llm model default show` to inspect the default and `teamy-llm model list` to inspect available models."
             );
         }
-        self.prompt = vec![super::prompt_input::resolve_prompt(self.prompt, &cancellation).await?];
-        let request = self.into_request(service)?;
+        let request = self.into_request_with_content(service, content)?;
         let stream_text = output != Some(OutputFormat::Json);
         let mut stdout = io::stdout();
         let mut observer = PromptObserver {
@@ -158,11 +299,20 @@ impl PromptCli {
             first_visible: true,
         };
         let result = if let Some(address) = address.as_deref() {
-            super::streaming::generate_resident(address, request, &cancellation, &mut |event| {
-                observer
-                    .observe(event)
-                    .wrap_err("cannot write prompt output")
-            })
+            crate::cli::daemon_client::generate_remote(
+                address,
+                request,
+                cancellation.clone(),
+                &mut |event| {
+                    observer.observe(event).map_err(|error| {
+                        teamy_llm_core::ServiceError::new(
+                            teamy_llm_core::ServiceErrorKind::Internal,
+                            error.to_string(),
+                        )
+                    })
+                },
+                &mut crate::remote_logging::replay,
+            )
             .await?
         } else {
             service.generate_with_cancellation(request, Some(cancellation), &mut |event| {
@@ -203,7 +353,7 @@ impl<W: Write> PromptObserver<'_, W> {
         match event {
             GenerateEvent::Token { text, .. } => {
                 if self.first_token {
-                    tracing::info!(
+                    tracing::debug!(
                         elapsed_ms = self.requested_at.elapsed().as_secs_f64() * 1000.0,
                         "first generated token"
                     );
@@ -216,7 +366,7 @@ impl<W: Write> PromptObserver<'_, W> {
                 // visible token from the rest of its streamed response.
                 let first_visible_ready = self.first_visible && has_visible_text(&text);
                 if first_visible_ready {
-                    tracing::info!(
+                    tracing::debug!(
                         elapsed_ms = self.requested_at.elapsed().as_secs_f64() * 1000.0,
                         streaming_to_stdout = self.stream_text,
                         "first visible model text"
@@ -281,7 +431,7 @@ mod tests {
             .without_time()
             .with_ansi(false)
             .with_target(false)
-            .with_max_level(tracing::Level::INFO)
+            .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || diagnostics.clone())
             .finish();
 
@@ -316,32 +466,85 @@ mod tests {
     }
 
     #[test]
-    fn named_orca_thinking_budget_matches_case_insensitive_inventory_selection() {
-        // Explicit names resolve their budget without reading model artifacts or
-        // the current user's default-model record.
+    fn omitted_generation_limit_is_unlimited_in_direct_and_thinking_modes() {
+        // Building a request must not read models or the default-model record
+        // merely to invent a generation length.
         let service = TeamyLlmService::new(
             AppHome("synthetic-app-home".into()),
             CacheHome("synthetic-cache-home".into()),
         );
-        for name in [
-            ORCA_MODEL_NAME.to_owned(),
-            format!("  {}  ", ORCA_MODEL_NAME.to_ascii_uppercase()),
-        ] {
+        for thinking in [false, true] {
             let request = generation_request(
                 &service,
-                &ModelSelectionArgs {
-                    model: Some(name),
-                    model_dir: None,
-                },
+                &ModelSelectionArgs::default(),
                 None,
-                true,
+                thinking,
                 None,
                 None,
                 "example".into(),
             )
             .unwrap();
-            assert_eq!(request.max_new_tokens, 512);
+            assert_eq!(request.max_new_tokens, None);
+            assert_eq!(
+                request.thinking_mode,
+                if thinking {
+                    ThinkingMode::Thinking
+                } else {
+                    ThinkingMode::Direct
+                }
+            );
+            assert!(!request.strict);
         }
+    }
+
+    #[test]
+    fn parser_preserves_explicit_large_budgets_and_strict_without_clamping() {
+        let cli = crate::cli::parse([
+            "prompt",
+            "--max-new-tokens",
+            "300000",
+            "--context-tokens",
+            "300000",
+            "--strict",
+            "example",
+        ])
+        .into_result()
+        .unwrap()
+        .value;
+        let crate::cli::Command::Prompt(prompt) = cli.command else {
+            panic!("prompt");
+        };
+        let service = TeamyLlmService::new(
+            AppHome("synthetic-app-home".into()),
+            CacheHome("synthetic-cache-home".into()),
+        );
+        let request = prompt.into_request(&service).unwrap();
+        assert_eq!(request.max_new_tokens, Some(300000));
+        assert_eq!(request.context_tokens, Some(300000));
+        assert!(request.strict);
+    }
+
+    #[test]
+    fn request_rejects_only_an_explicit_zero_generation_limit() {
+        let service = TeamyLlmService::new(
+            AppHome("synthetic-app-home".into()),
+            CacheHome("synthetic-cache-home".into()),
+        );
+        let error = generation_request(
+            &service,
+            &ModelSelectionArgs::default(),
+            None,
+            false,
+            Some(0),
+            None,
+            "example".into(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--max-new-tokens must be at least 1")
+        );
     }
 
     #[test]
@@ -447,5 +650,53 @@ mod tests {
         );
         assert!(observer.first_visible);
         assert_eq!(unflushed.0, b"x");
+    }
+}
+
+#[cfg(test)]
+mod elapsed_budget_tests {
+    use super::*;
+    fn options(arguments: &[&str]) -> PromptCli {
+        match crate::cli::parse(arguments.iter().copied())
+            .into_result()
+            .unwrap()
+            .value
+            .command
+        {
+            crate::cli::Command::Prompt(options) => options,
+            _ => panic!("expected prompt"),
+        }
+    }
+    #[test]
+    fn only_actual_stdin_sources_are_exempt() {
+        for arguments in [
+            vec!["prompt", "--", "-"],
+            vec!["prompt", "--template-file", "-"],
+        ] {
+            assert_eq!(options(&arguments).elapsed_duration_warn_threshold(), None);
+        }
+        for arguments in [
+            vec!["prompt"],
+            vec!["prompt", "hello"],
+            vec!["prompt", "--", "hello", "-"],
+            vec!["prompt", "--template", "-"],
+        ] {
+            assert_eq!(
+                options(&arguments).elapsed_duration_warn_threshold(),
+                Some(std::time::Duration::from_secs(90))
+            );
+        }
+        assert_eq!(
+            options(&["prompt", "--template", "-", "--render-only"])
+                .elapsed_duration_warn_threshold(),
+            Some(std::time::Duration::from_secs(3))
+        );
+    }
+    #[test]
+    fn finite_budget_uses_requested_timeout() {
+        assert_eq!(
+            options(&["prompt", "--timeout-ms", "2000", "hello"]).elapsed_duration_warn_threshold(),
+            Some(std::time::Duration::from_secs(32))
+        );
     }
 }

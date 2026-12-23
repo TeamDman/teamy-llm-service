@@ -12,11 +12,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use makepad_ai_llm::{TensorId, TensorType};
 use makepad_ai_llm::runtime::{
     allocate_hybrid_shared_cache_tensors, build_hybrid_decode_graph_with_attention_key_count,
 };
 use makepad_ai_llm::{LlamaModel, LlamaSessionConfig};
+use makepad_ai_llm::{TensorId, TensorType};
 
 struct Args {
     model_path: PathBuf,
@@ -29,7 +29,10 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let model_path = PathBuf::from(args.next().ok_or("usage: llama-graph-census <model.gguf>")?);
+    let model_path = PathBuf::from(
+        args.next()
+            .ok_or("usage: llama-graph-census <model.gguf>")?,
+    );
     let mut out = Args {
         model_path,
         n_tokens: 1,
@@ -43,7 +46,9 @@ fn parse_args() -> Result<Args, String> {
             args.next().ok_or_else(|| format!("{name} needs a value"))
         };
         match arg.as_str() {
-            "--n-tokens" => out.n_tokens = take("--n-tokens")?.parse().map_err(|e| format!("{e}"))?,
+            "--n-tokens" => {
+                out.n_tokens = take("--n-tokens")?.parse().map_err(|e| format!("{e}"))?
+            }
             "--n-outputs" => {
                 out.n_outputs = take("--n-outputs")?.parse().map_err(|e| format!("{e}"))?
             }
@@ -126,7 +131,11 @@ fn run() -> Result<(), String> {
             &t.nb[..],
             if t.is_contiguous() { " cont" } else { "" },
             if t.is_view() { " view" } else { "" },
-            if t.data_offset.is_some() { " resident" } else { "" },
+            if t.data_offset.is_some() {
+                " resident"
+            } else {
+                ""
+            },
         )
     };
 
@@ -174,7 +183,10 @@ fn run() -> Result<(), String> {
     for (op, count) in &op_counts {
         println!("{count:5} {op}");
     }
-    println!("\n== unique (op, types, layout) signatures: {} ==", summary.len());
+    println!(
+        "\n== unique (op, types, layout) signatures: {} ==",
+        summary.len()
+    );
     for sig in &summary {
         println!("{sig}");
     }

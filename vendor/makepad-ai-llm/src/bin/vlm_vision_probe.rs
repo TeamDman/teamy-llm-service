@@ -87,7 +87,10 @@ fn compare(label: &str, ours: &[f32], theirs: &[f32]) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: {} <mmproj.gguf> <image.ppm> [reference_prefix]", args[0]);
+        eprintln!(
+            "usage: {} <mmproj.gguf> <image.ppm> [reference_prefix]",
+            args[0]
+        );
         std::process::exit(1);
     }
     let mmproj_path = &args[1];
@@ -135,8 +138,7 @@ fn main() {
     }
 
     let t1 = Instant::now();
-    let mut tower =
-        VisionTower::load(mmproj_path).expect("load vision tower");
+    let mut tower = VisionTower::load(mmproj_path).expect("load vision tower");
     println!("tower loaded in {:.2} s", t1.elapsed().as_secs_f64());
 
     let t2 = Instant::now();
@@ -149,12 +151,15 @@ fn main() {
     );
     let t3 = Instant::now();
     let embd2 = tower.encode(&prepared).expect("encode 2");
-    println!("second encode {:.1} ms", t3.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "second encode {:.1} ms",
+        t3.elapsed().as_secs_f64() * 1000.0
+    );
     assert_eq!(embd.len(), embd2.len());
 
     let mean = embd.iter().map(|&v| v as f64).sum::<f64>() / embd.len() as f64;
-    let rms = (embd.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / embd.len() as f64)
-        .sqrt();
+    let rms =
+        (embd.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / embd.len() as f64).sqrt();
     print!("embd mean {mean:.6} rms {rms:.6} first8:");
     for v in &embd[..8] {
         print!(" {v:.5}");

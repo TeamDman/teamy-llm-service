@@ -14,8 +14,8 @@
 //! Usage: `llama-slot-probe <model.gguf> [--tokens N] [--slots N]`
 
 use makepad_ai_llm::{
-    LaneEvent, LaneExecutor, LaneRequest, LaneScheduler, LlamaModel,
-    LlamaSamplingParams, LlamaSession, LlamaSessionConfig, LlamaVocab, SlotTable,
+    LaneEvent, LaneExecutor, LaneRequest, LaneScheduler, LlamaModel, LlamaSamplingParams,
+    LlamaSession, LlamaSessionConfig, LlamaVocab, SlotTable,
 };
 use std::collections::HashMap;
 
@@ -159,7 +159,10 @@ fn main() {
                 index += 2;
             }
             "--spec" => {
-                let depth = rest.get(index + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                let depth = rest
+                    .get(index + 1)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 SPEC_DRAFT.store(depth, std::sync::atomic::Ordering::Relaxed);
                 index += 2;
             }
@@ -322,7 +325,9 @@ fn main() {
     // route: a test that let the width timelines differ would be measuring the
     // quantiser, not the scheduler.
     match dynamic_join_leave(&model, &vocab, slots, PER_SLOT_CONTEXT) {
-        Ok(steps) => println!("PASS: lane 0 survived {steps} steps of neighbours joining and leaving"),
+        Ok(steps) => {
+            println!("PASS: lane 0 survived {steps} steps of neighbours joining and leaving")
+        }
         Err(e) => {
             eprintln!("FAIL (dynamic join/leave): {e}");
             std::process::exit(1);
@@ -410,7 +415,9 @@ fn run_shipping(
         }
     };
     let submit = |exec: &mut LaneExecutor, job: u64, text: &str| -> Result<(), String> {
-        let prompt = vocab.tokenize(text, true, true).map_err(|e| e.to_string())?;
+        let prompt = vocab
+            .tokenize(text, true, true)
+            .map_err(|e| e.to_string())?;
         exec.scheduler()
             .submit(LaneRequest {
                 job,
@@ -424,9 +431,9 @@ fn run_shipping(
     };
     // A prefill consumes a step, so each lane needs one extra to get going.
     let pump = |exec: &mut LaneExecutor,
-                    streams: &mut HashMap<u64, Vec<i32>>,
-                    decode_steps: usize,
-                    prefills: usize|
+                streams: &mut HashMap<u64, Vec<i32>>,
+                decode_steps: usize,
+                prefills: usize|
      -> Result<(), String> {
         for _ in 0..(decode_steps + prefills) {
             record(exec.step()?, streams);
@@ -455,9 +462,11 @@ fn run_shipping(
     // false the box is correct but SLOW, and slow is the regression the user
     // explicitly refused.
     if spec_draft() > 0 && !solo_speculated {
-        return Err("a SOLE lane did not take the speculative path, so solo chat would run at \n  \
+        return Err(
+            "a SOLE lane did not take the speculative path, so solo chat would run at \n  \
                     the batched rate - correct, but the regression the user rejected"
-            .to_string());
+                .to_string(),
+        );
     }
     if spec_draft() > 0 {
         println!("  sole lane took the speculative path");
@@ -538,31 +547,37 @@ fn run_timeline(
     let mut streams: Vec<Vec<i32>> = vec![Vec::new(); slots as usize];
 
     let join = |session: &mut LlamaSession,
-                    table: &mut SlotTable,
-                    next_token: &mut Vec<i32>,
-                    text: &str|
+                table: &mut SlotTable,
+                next_token: &mut Vec<i32>,
+                text: &str|
      -> Result<usize, String> {
-        let prompt = vocab.tokenize(text, true, true).map_err(|e| e.to_string())?;
+        let prompt = vocab
+            .tokenize(text, true, true)
+            .map_err(|e| e.to_string())?;
         let lane = table.admit().ok_or_else(|| "slot table full".to_string())?;
         let slot = table.slot(lane).ok_or_else(|| "slot missing".to_string())?;
         let (kv_base, state_row) = (slot.kv_base(), slot.live_state_row());
         let logits = session
             .prefill_slot_chunk(lane, kv_base, state_row, 0, &prompt)
             .map_err(|e| format!("lane {lane} prefill: {e}"))?;
-        table.advance(lane, prompt.len()).map_err(|e| e.to_string())?;
+        table
+            .advance(lane, prompt.len())
+            .map_err(|e| e.to_string())?;
         table.begin_decoding(lane).map_err(|e| e.to_string())?;
         next_token[lane] = argmax_token_id(&logits).ok_or_else(|| "no argmax".to_string())?;
         Ok(lane)
     };
 
     let decode_steps = |session: &mut LlamaSession,
-                            table: &mut SlotTable,
-                            next_token: &mut Vec<i32>,
-                            streams: &mut Vec<Vec<i32>>,
-                            count: usize|
+                        table: &mut SlotTable,
+                        next_token: &mut Vec<i32>,
+                        streams: &mut Vec<Vec<i32>>,
+                        count: usize|
      -> Result<(), String> {
         for _ in 0..count {
-            let plan = table.plan_step().ok_or_else(|| "nothing to plan".to_string())?;
+            let plan = table
+                .plan_step()
+                .ok_or_else(|| "nothing to plan".to_string())?;
             let tokens: Vec<i32> = plan.slots.iter().map(|s| next_token[s.slot]).collect();
             let rows = session
                 .step_slots(&plan, &tokens)
@@ -570,8 +585,7 @@ fn run_timeline(
             for (row, step) in rows.iter().zip(&plan.slots) {
                 let lane = step.slot;
                 streams[lane].push(next_token[lane]);
-                next_token[lane] =
-                    argmax_token_id(row).ok_or_else(|| "no argmax".to_string())?;
+                next_token[lane] = argmax_token_id(row).ok_or_else(|| "no argmax".to_string())?;
                 table.advance(lane, 1).map_err(|e| e.to_string())?;
             }
         }
@@ -579,11 +593,23 @@ fn run_timeline(
     };
 
     join(&mut session, &mut table, &mut next_token, LANE_PROMPTS[0])?;
-    decode_steps(&mut session, &mut table, &mut next_token, &mut streams, SOLO_STEPS)?;
+    decode_steps(
+        &mut session,
+        &mut table,
+        &mut next_token,
+        &mut streams,
+        SOLO_STEPS,
+    )?;
 
     let joined_a = join(&mut session, &mut table, &mut next_token, neighbours[0])?;
     let _joined_b = join(&mut session, &mut table, &mut next_token, neighbours[1])?;
-    decode_steps(&mut session, &mut table, &mut next_token, &mut streams, WIDE_STEPS)?;
+    decode_steps(
+        &mut session,
+        &mut table,
+        &mut next_token,
+        &mut streams,
+        WIDE_STEPS,
+    )?;
 
     table.retire(joined_a).map_err(|e| e.to_string())?;
     decode_steps(
@@ -614,8 +640,13 @@ fn dynamic_join_leave(
         per_slot_context,
         &[LANE_PROMPTS[1], LANE_PROMPTS[2]],
     )?;
-    let (lane0_b, streams_b) =
-        run_timeline(model, vocab, slots, per_slot_context, &[ALT_PROMPTS[1], ALT_PROMPTS[2]])?;
+    let (lane0_b, streams_b) = run_timeline(
+        model,
+        vocab,
+        slots,
+        per_slot_context,
+        &[ALT_PROMPTS[1], ALT_PROMPTS[2]],
+    )?;
 
     if lane0_a != lane0_b {
         let at = lane0_a
@@ -654,7 +685,10 @@ fn timing_sweep(
 
     println!();
     println!("=== steady-state decode, {MEASURE} steps after {WARMUP} warm-up ===");
-    println!("{:>6}  {:>11}  {:>13}  {:>11}", "lanes", "step ms", "per-lane tok/s", "aggregate");
+    println!(
+        "{:>6}  {:>11}  {:>13}  {:>11}",
+        "lanes", "step ms", "per-lane tok/s", "aggregate"
+    );
 
     for active in 1..=max_lanes {
         let prompts: Vec<Vec<i32>> = LANE_PROMPTS
@@ -671,7 +705,9 @@ fn timing_sweep(
             let logits = session
                 .prefill_slot_chunk(lane, kv_base, state_row, 0, prompt)
                 .map_err(|e| format!("lane {lane} prefill: {e}"))?;
-            table.advance(lane, prompt.len()).map_err(|e| e.to_string())?;
+            table
+                .advance(lane, prompt.len())
+                .map_err(|e| e.to_string())?;
             table.begin_decoding(lane).map_err(|e| e.to_string())?;
             next_token.push(argmax_token_id(&logits).ok_or_else(|| "no argmax".to_string())?);
         }
@@ -681,7 +717,9 @@ fn timing_sweep(
             if step == WARMUP {
                 started = Some(std::time::Instant::now());
             }
-            let plan = table.plan_step().ok_or_else(|| "nothing to plan".to_string())?;
+            let plan = table
+                .plan_step()
+                .ok_or_else(|| "nothing to plan".to_string())?;
             let tokens: Vec<i32> = plan.slots.iter().map(|s| next_token[s.slot]).collect();
             let rows = session
                 .step_slots(&plan, &tokens)
@@ -692,7 +730,9 @@ fn timing_sweep(
                 table.advance(lane, 1).map_err(|e| e.to_string())?;
             }
         }
-        let elapsed = started.ok_or_else(|| "timer never started".to_string())?.elapsed();
+        let elapsed = started
+            .ok_or_else(|| "timer never started".to_string())?
+            .elapsed();
         let step_ms = elapsed.as_secs_f64() * 1e3 / MEASURE as f64;
         let per_lane = 1000.0 / step_ms;
         println!(
@@ -736,7 +776,11 @@ fn run_batch_with_neighbours(
         .tokenize(LANE_PROMPTS[0], true, true)
         .map_err(|e| e.to_string())?];
     for text in others.iter().take(lanes - 1) {
-        prompts.push(vocab.tokenize(text, true, true).map_err(|e| e.to_string())?);
+        prompts.push(
+            vocab
+                .tokenize(text, true, true)
+                .map_err(|e| e.to_string())?,
+        );
     }
 
     let mut session = build_session(model, slots, per_slot_context)?;
@@ -786,7 +830,9 @@ fn neighbour_invariance(
     max_new: usize,
     per_slot_context: u32,
 ) -> Result<usize, String> {
-    let lanes = (slots as usize).min(LANE_PROMPTS.len()).min(ALT_PROMPTS.len());
+    let lanes = (slots as usize)
+        .min(LANE_PROMPTS.len())
+        .min(ALT_PROMPTS.len());
     if lanes < 2 {
         return Err("neighbour invariance needs at least 2 lanes".to_string());
     }
@@ -876,9 +922,11 @@ fn solo_speed_floor(
     tokens: usize,
 ) -> Result<(), String> {
     if spec_draft() == 0 {
-        return Err("needs --spec N: with speculation off there is no floor to measure, \n  \
+        return Err(
+            "needs --spec N: with speculation off there is no floor to measure, \n  \
                     and passing would certify the unspeculated rate as if it were the target"
-            .to_string());
+                .to_string(),
+        );
     }
     let params = LlamaSamplingParams {
         temperature: 0.7,
@@ -886,7 +934,9 @@ fn solo_speed_floor(
         seed: 1234,
         ..LlamaSamplingParams::default()
     };
-    let prompt = vocab.tokenize(PROMPT, true, true).map_err(|e| e.to_string())?;
+    let prompt = vocab
+        .tokenize(PROMPT, true, true)
+        .map_err(|e| e.to_string())?;
 
     // --- 1. session-native, the campaign path ---
     let mut session = build_session(model, slots, per_slot_context)?;
@@ -910,8 +960,7 @@ fn solo_speed_floor(
     let native_rate = native.token_ids.len() as f64 / native_secs.max(1e-9);
     let after = session.speculative_stats();
     let rounds = after.map(|a| a.rounds).unwrap_or(0) - before.map(|b| b.rounds).unwrap_or(0);
-    let accepted =
-        after.map(|a| a.accepted).unwrap_or(0) - before.map(|b| b.accepted).unwrap_or(0);
+    let accepted = after.map(|a| a.accepted).unwrap_or(0) - before.map(|b| b.accepted).unwrap_or(0);
     let drafted = after.map(|a| a.drafted).unwrap_or(0) - before.map(|b| b.drafted).unwrap_or(0);
     // Where the round actually goes. Without this a low tok/s is just a low
     // tok/s: draft-heavy says the draft head is the cost (a restricted-vocab
@@ -1009,9 +1058,11 @@ fn solo_speed_floor(
     );
 
     if !speculating {
-        return Err("the sole lane did NOT take the speculative path. Solo chat runs at the \n  \
+        return Err(
+            "the sole lane did NOT take the speculative path. Solo chat runs at the \n  \
                     batched rate: correct, and the regression the user rejected."
-            .to_string());
+                .to_string(),
+        );
     }
     if !finished {
         return Err("the lane never finished inside its own token budget".to_string());
@@ -1071,14 +1122,18 @@ fn prefill_rate_gate(
     const MIN_PREFILL_RATE: f64 = 1500.0;
 
     if slots < 2 {
-        return Err("needs at least 2 slots: with one lane every base is 0 and there is \n  \
+        return Err(
+            "needs at least 2 slots: with one lane every base is 0 and there is \n  \
                     nothing to compare"
-            .to_string());
+                .to_string(),
+        );
     }
     // A real prompt, not a repeated token: the tokenizer's own output, tiled
     // until it is as long as a taught context. Repeating one id would let a
     // cache or a degenerate attention pattern flatter the measurement.
-    let unit = vocab.tokenize(PROMPT, true, true).map_err(|e| e.to_string())?;
+    let unit = vocab
+        .tokenize(PROMPT, true, true)
+        .map_err(|e| e.to_string())?;
     if unit.is_empty() {
         return Err("tokenizer produced nothing for the probe prompt".to_string());
     }
@@ -1107,7 +1162,8 @@ fn prefill_rate_gate(
     // so halving the chunk count halves that read. The sweep says where that
     // stops paying and the FFN takes over.
     const CHUNKS: [usize; 5] = [64, 256, 512, 1024, 2048];
-    let mut rates: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+    let mut rates: std::collections::HashMap<(usize, usize), f64> =
+        std::collections::HashMap::new();
     for &lane in &[0usize, top] {
         for &chunk in CHUNKS.iter() {
             // Two passes over a FRESH table each time. The first pays for every
@@ -1136,9 +1192,13 @@ fn prefill_rate_gate(
                     // A chunk that does not fit is DATA, not a crash: the whole
                     // question this sweep answers is how big a chunk a lane's
                     // key span can hold, and the ceiling is part of the answer.
-                    if let Err(e) =
-                        session.prefill_slot_chunk(lane, kv_base, state_row, start, &prompt[ingested..end])
-                    {
+                    if let Err(e) = session.prefill_slot_chunk(
+                        lane,
+                        kv_base,
+                        state_row,
+                        start,
+                        &prompt[ingested..end],
+                    ) {
                         failed = Some(format!("{e}"));
                         break;
                     }
@@ -1148,7 +1208,10 @@ fn prefill_rate_gate(
                     ingested = end;
                 }
                 if let Some(err) = failed {
-                    println!("{lane:>5}  {kv_base:>9}  {chunk:>6}  {pass:>4}  {:>9}  {err}", "-");
+                    println!(
+                        "{lane:>5}  {kv_base:>9}  {chunk:>6}  {pass:>4}  {:>9}  {err}",
+                        "-"
+                    );
                     break;
                 }
                 let secs = started.elapsed().as_secs_f64();
@@ -1171,7 +1234,10 @@ fn prefill_rate_gate(
         .iter()
         .filter_map(|c| rates.get(&(top, *c)).copied())
         .fold(0.0f64, f64::max);
-    println!("lane 0 best {best_lane0:.1} tok/s, lane {top} best {best_top:.1} tok/s, ratio {:.2}", best_top / best_lane0.max(1e-9));
+    println!(
+        "lane 0 best {best_lane0:.1} tok/s, lane {top} best {best_top:.1} tok/s, ratio {:.2}",
+        best_top / best_lane0.max(1e-9)
+    );
 
     if best_top < MIN_PREFILL_RATE {
         return Err(format!(
@@ -1265,7 +1331,13 @@ fn batched_interleave(
     let table = session.new_slot_table().map_err(|e| e.to_string())?;
     let mut reference = Vec::new();
     for (lane, prompt) in prompts.iter().enumerate() {
-        reference.push(decode_lane_alone(&mut session, &table, lane, prompt, max_new)?);
+        reference.push(decode_lane_alone(
+            &mut session,
+            &table,
+            lane,
+            prompt,
+            max_new,
+        )?);
     }
 
     // Batched pass: a fresh session so no state carries over, all lanes

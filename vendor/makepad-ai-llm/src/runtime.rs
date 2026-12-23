@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::metal_compiled::{
-    create_context_main_buffer_no_copy, create_context_ro_buffer,
-    execute_compiled_graph, execute_compiled_graph_in_active_batch,
-    execute_compiled_graph_with_buffer_inputs, prepare_graph,
-    MetalCompiledGraph, MetalContextBuffers, MetalGraphSession, MetalGraphTensorBufferCopy,
-    MetalGraphTensorWrite, MetalPreparedGraph,
+    create_context_main_buffer_no_copy, create_context_ro_buffer, execute_compiled_graph,
+    execute_compiled_graph_in_active_batch, execute_compiled_graph_with_buffer_inputs,
+    prepare_graph, MetalCompiledGraph, MetalContextBuffers, MetalGraphSession,
+    MetalGraphTensorBufferCopy, MetalGraphTensorWrite, MetalPreparedGraph,
 };
 use crate::{
     ggml_row_size_for_type, BufferUsage, Context, GluOp, Graph, InitParams, Op, Prec, SortOrder,
@@ -248,9 +247,8 @@ fn mask_row_span(
 ) -> Result<MaskRowSpan> {
     let upper = usize::try_from(upper)
         .map_err(|_| LlamaError::format(format!("negative attention position {}", upper)))?;
-    let lower = usize::try_from(lower).map_err(|_| {
-        LlamaError::format(format!("negative attention key lower bound {}", lower))
-    })?;
+    let lower = usize::try_from(lower)
+        .map_err(|_| LlamaError::format(format!("negative attention key lower bound {}", lower)))?;
     if upper >= key_count {
         return Err(LlamaError::format(format!(
             "attention position {} exceeds key_count {}",
@@ -988,9 +986,7 @@ pub fn checkpointed_state_rows(
             let row = i32::try_from(token)
                 .ok()
                 .and_then(|token| base.checked_add(token))
-                .ok_or_else(|| {
-                    LlamaError::format("checkpoint row does not fit in i32")
-                })?;
+                .ok_or_else(|| LlamaError::format("checkpoint row does not fit in i32"))?;
             rows.push(row);
         }
     }
@@ -3790,7 +3786,6 @@ fn state_write_rows_all(
     .map_err(LlamaError::format)
 }
 
-
 fn build_delta_net_chunking(
     ctx: &mut Context,
     _block: &DeltaNetRecurrentBlockSpec,
@@ -4371,8 +4366,8 @@ fn build_delta_net_recurrent_decode_from_hidden(
     let block = &spec.block;
     let n_tokens_i64 =
         i64::try_from(n_tokens).map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?;
-    let n_seqs = i64::try_from(n_seqs)
-        .map_err(|_| LlamaError::format("n_seqs does not fit in i64"))?;
+    let n_seqs =
+        i64::try_from(n_seqs).map_err(|_| LlamaError::format("n_seqs does not fit in i64"))?;
     // The state-row input carries BOTH roles, and the sequence count is an
     // explicit argument rather than something inferred from its length.
     //
@@ -4738,7 +4733,11 @@ fn build_delta_net_recurrent_decode_from_hidden(
     let mut r_cache_updates = Vec::with_capacity(1);
     {
         let element = row_size(conv_input_tensor.desc.ty, 1)?;
-        let rows = if recurrent_checkpoints { n_tokens as i64 } else { n_seqs };
+        let rows = if recurrent_checkpoints {
+            n_tokens as i64
+        } else {
+            n_seqs
+        };
         let conv_states_at = if !recurrent_checkpoints {
             // One window per sequence: the last `conv_prefix` columns.
             ctx.view_3d(
@@ -4797,7 +4796,8 @@ fn build_delta_net_recurrent_decode_from_hidden(
             .map_err(LlamaError::format)?;
         ctx.set_tensor_name(conv_states_rows, format!("{prefix}.last_conv_states_rows"))
             .map_err(LlamaError::format)?;
-        let write_rows = state_write_rows_all(ctx, input_state_rows, recurrent_checkpoints, n_seqs)?;
+        let write_rows =
+            state_write_rows_all(ctx, input_state_rows, recurrent_checkpoints, n_seqs)?;
         r_cache_updates.push(
             ctx.set_rows(r_cache, conv_states_rows, write_rows, BufferUsage::State)
                 .map_err(LlamaError::format)?,
@@ -5127,7 +5127,12 @@ fn build_delta_net_recurrent_decode_from_hidden(
             .view_2d(new_state, s_width, n_seqs, new_state_nb3, 0)
             .map_err(LlamaError::format)?;
         vec![ctx
-            .set_rows(s_cache, new_state_rows, input_state_rows, BufferUsage::State)
+            .set_rows(
+                s_cache,
+                new_state_rows,
+                input_state_rows,
+                BufferUsage::State,
+            )
             .map_err(LlamaError::format)?]
     } else {
         checkpoint_s_updates
@@ -6896,9 +6901,8 @@ fn build_hybrid_decode_graph_impl(
     // rebuilding 16 identical masks every token.
     let mut shared_kq_masks: BTreeMap<(u32, Option<u32>, i64, i64), TensorId> = BTreeMap::new();
     if has_attention {
-        let n_kv = i64::try_from(attention_key_count).map_err(|_| {
-            LlamaError::format("attention decode key_count does not fit in i64")
-        })?;
+        let n_kv = i64::try_from(attention_key_count)
+            .map_err(|_| LlamaError::format("attention decode key_count does not fit in i64"))?;
         let n_tok = i64::try_from(n_tokens)
             .map_err(|_| LlamaError::format("n_tokens does not fit in i64"))?;
         for layer in &spec.layers {
@@ -6916,10 +6920,7 @@ fn build_hybrid_decode_graph_impl(
             let name = if shared_kq_masks.is_empty() {
                 "hybrid_decode.attn_inp_kq_mask".to_string()
             } else {
-                format!(
-                    "hybrid_decode.attn_inp_kq_mask_{}",
-                    shared_kq_masks.len()
-                )
+                format!("hybrid_decode.attn_inp_kq_mask_{}", shared_kq_masks.len())
             };
             let mask = ctx
                 .new_named_tensor(name, ty, 4, &[n_kv, n_tok, 1, 1], BufferUsage::Activations)
@@ -7582,7 +7583,11 @@ pub fn create_metal_context_buffer_with_runtime(
     // Two-region (mapped weight) contexts get a read-only no-copy buffer
     // over the mapping plus a no-copy dirty buffer over the arena.
     let ro_buffer = create_context_ro_buffer(runtime, ctx).map_err(LlamaError::format)?;
-    let ro_split = if ro_buffer.is_some() { ctx.ro_split() } else { 0 };
+    let ro_split = if ro_buffer.is_some() {
+        ctx.ro_split()
+    } else {
+        0
+    };
     // Zero-copy shared weights on unified memory (one resident copy
     // instead of CPU arena + private GPU duplicate).
     let main_buffer = create_context_main_buffer_no_copy(runtime, ctx, BufferStorageMode::Private)
@@ -7840,7 +7845,9 @@ pub fn compile_hybrid_decode_metal(
     spec: &HybridDecodeSpec,
     n_tokens: usize,
 ) -> Result<CompiledHybridDecodeMetal> {
-    compile_hybrid_decode_metal_impl(weights, spec, None, None, None, n_tokens, n_tokens, 0, None, 1)
+    compile_hybrid_decode_metal_impl(
+        weights, spec, None, None, None, n_tokens, n_tokens, 0, None, 1,
+    )
 }
 
 pub fn compile_hybrid_decode_metal_with_outputs(
@@ -7849,7 +7856,9 @@ pub fn compile_hybrid_decode_metal_with_outputs(
     n_tokens: usize,
     n_outputs: usize,
 ) -> Result<CompiledHybridDecodeMetal> {
-    compile_hybrid_decode_metal_impl(weights, spec, None, None, None, n_tokens, n_outputs, 0, None, 1)
+    compile_hybrid_decode_metal_impl(
+        weights, spec, None, None, None, n_tokens, n_outputs, 0, None, 1,
+    )
 }
 
 pub fn compile_hybrid_decode_metal_with_shared_state(
@@ -8068,13 +8077,7 @@ pub fn compile_hybrid_token_generation_metal_with_shared_state(
     shared_cache: &HybridSharedCacheTensorIds,
     shared_buffers: &MetalContextBuffers,
 ) -> Result<CompiledHybridDecodeMetal> {
-    compile_hybrid_decode_metal_with_shared_state(
-        weights,
-        spec,
-        shared_cache,
-        shared_buffers,
-        1,
-    )
+    compile_hybrid_decode_metal_with_shared_state(weights, spec, shared_cache, shared_buffers, 1)
 }
 
 pub fn compile_hybrid_token_generation_metal_with_shared_runtime_and_state(
@@ -8386,7 +8389,10 @@ pub(crate) fn build_hybrid_decode_writes(
             // nothing below it to exclude.
             let base = cache_view.graph_key_base;
             let (uppers, lowers) = if base == 0 {
-                (layout.attention_write_indices.clone(), layout.attention_key_lower_bounds.clone())
+                (
+                    layout.attention_write_indices.clone(),
+                    layout.attention_key_lower_bounds.clone(),
+                )
             } else {
                 (
                     window_relative_rows(&layout.attention_write_indices, base)?,
@@ -8882,9 +8888,6 @@ fn build_rms_norm_mul(
     Ok(scaled)
 }
 
-
-
-
 /// Masks are ALWAYS written at the graph's full key width: the causal fill
 /// puts -inf on every key beyond a query's position, which exactly covers
 /// the unwritten cache tail when graph_key_count > cache_tokens. Never
@@ -8896,8 +8899,6 @@ fn attention_mask_write_key_count(ctx: &Context, tensor_id: TensorId) -> Result<
     let tensor = require_tensor(ctx, tensor_id)?;
     ne_usize(tensor, 0)
 }
-
-
 
 fn row_size(ty: TensorType, ne: i64) -> Result<usize> {
     ggml_row_size_for_type(ty, ne).map_err(LlamaError::format)
@@ -9360,10 +9361,7 @@ mod tests {
         );
         // Base 0 is the identity, which is why every graph that existed before
         // this window is byte-identical under it.
-        assert_eq!(
-            window_relative_rows(&writes, 0).expect("no window"),
-            writes
-        );
+        assert_eq!(window_relative_rows(&writes, 0).expect("no window"), writes);
     }
 
     #[test]
@@ -9456,7 +9454,10 @@ mod tests {
         // into lane 0's rows for every token but the first — plausible text,
         // wrong conversation.
         let rows = checkpointed_state_rows(&[0, 8], &[0, 8], 3).expect("rows");
-        assert_eq!(rows, vec![0, 8, /* t0 */ 0, 8, /* t1 */ 1, 9, /* t2 */ 2, 10]);
+        assert_eq!(
+            rows,
+            vec![0, 8, /* t0 */ 0, 8, /* t1 */ 1, 9, /* t2 */ 2, 10]
+        );
         assert_eq!(rows.len(), 2 + 2 * 3);
     }
 
@@ -10186,3 +10187,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_prefill_tests.rs"]
+mod packed_prefill_tests;

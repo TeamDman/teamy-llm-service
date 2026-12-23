@@ -12,6 +12,8 @@ fn main() {
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
-    eprintln!("llama-cuda-canary: the CUDA llama executor and its canary only exist on Linux/Windows");
+    eprintln!(
+        "llama-cuda-canary: the CUDA llama executor and its canary only exist on Linux/Windows"
+    );
     std::process::exit(2);
 }

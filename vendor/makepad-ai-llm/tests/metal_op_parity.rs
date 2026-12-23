@@ -6,9 +6,7 @@
 //! against it) diverges from true ggml op semantics.
 #![cfg(target_os = "macos")]
 
-use makepad_ai_llm::metal_compiled::{
-    execute_compiled_graph, prepare_graph, MetalGraphSession,
-};
+use makepad_ai_llm::metal_compiled::{execute_compiled_graph, prepare_graph, MetalGraphSession};
 use makepad_ai_llm::{BufferUsage, Context, Graph, InitParams, TensorId, TensorType};
 use makepad_ai_metal::{BufferStorageMode, MetalRuntime};
 
@@ -105,10 +103,7 @@ fn assert_close(name: &str, got: &[f32], want: &[f32], tol_abs: f32, tol_rel: f3
         // NaN compares false against everything, so an all-NaN output left
         // worst at 0.0 and the assert passed — the exact bug class this
         // suite exists to catch. Any non-finite deviation is a failure.
-        assert!(
-            d.is_finite(),
-            "{name}: non-finite @ {i}: got {g}, want {w}"
-        );
+        assert!(d.is_finite(), "{name}: non-finite @ {i}: got {g}, want {w}");
         if d > worst {
             worst = d;
             at = i;
@@ -131,7 +126,10 @@ fn metal_gated_delta_net_matches_shared_cpu_reference() {
     let k_data = f32s(&mut rng, sv * hk * n_t);
     let v_data = f32s(&mut rng, sv * h * n_t);
     let g_data: Vec<f32> = f32s(&mut rng, h * n_t).iter().map(|x| -x.abs()).collect();
-    let beta_data: Vec<f32> = f32s(&mut rng, h * n_t).iter().map(|x| 0.5 + 0.4 * x).collect();
+    let beta_data: Vec<f32> = f32s(&mut rng, h * n_t)
+        .iter()
+        .map(|x| 0.5 + 0.4 * x)
+        .collect();
     let state_data = f32s(&mut rng, sv * sv * h);
 
     let mut bench = MetalBench::new(8 << 20);

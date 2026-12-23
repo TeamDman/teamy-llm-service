@@ -16,7 +16,19 @@ pub struct ModelShowCli {
     pub name: Option<String>,
 }
 impl ModelShowCli {
-    pub fn invoke(mut self, service: &TeamyLlmService, output: Option<OutputFormat>) -> Result<()> {
+    pub fn invoke(
+        self,
+        service: &TeamyLlmService,
+        output: Option<OutputFormat>,
+    ) -> Result<crate::cli::cli_output::CliOutput> {
+        let elapsed_duration_warn_threshold = Some(std::time::Duration::from_secs(5));
+        self.run(service, output)?;
+        Ok(crate::cli::cli_output::CliOutput::none(
+            elapsed_duration_warn_threshold,
+        ))
+    }
+
+    fn run(mut self, service: &TeamyLlmService, output: Option<OutputFormat>) -> Result<()> {
         if let Some(name) = self.name {
             ensure!(
                 self.selection.model.is_none() && self.selection.model_dir.is_none(),

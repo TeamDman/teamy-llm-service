@@ -1,18 +1,22 @@
 //! Typed command tree derived from the Teamy Rust CLI template.
-pub mod benchmark;
+pub mod cli_output;
 pub mod command;
+pub mod daemon_args;
+pub(crate) mod daemon_client;
+pub(crate) mod daemon_drain;
 pub mod decide;
+pub mod doctor;
 pub mod global_args;
-pub mod health;
 pub mod interactive;
+pub mod log_format;
 pub mod model;
 pub mod model_selection;
 pub mod output;
 pub mod prompt;
-pub mod rank;
 pub mod serve;
-pub mod top_completions;
-pub mod top_tokens;
+pub mod status;
+pub mod stop;
+pub mod tokens;
 
 pub use command::Command;
 use facet::Facet;
@@ -46,11 +50,10 @@ struct InheritedHelp {
 /// Parse without installing process-global logging, signals or runtime hooks.
 pub fn parse(arguments: impl IntoIterator<Item = impl Into<String>>) -> figue::DriverOutcome<Cli> {
     let mut arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    normalize_help_aliases(&mut arguments);
+    let short_help_list = normalize_help_aliases(&mut arguments);
     if arguments.is_empty() {
         arguments.push("--help".into());
     }
-    let short_help_list = arguments.iter().any(|argument| argument == "--help=short");
     let config = figue::builder::<Cli>()
         .expect("Teamy LLM CLI schema should be valid")
         .cli(|cli| cli.args(arguments).strict())
@@ -98,22 +101,32 @@ pub fn parse(arguments: impl IntoIterator<Item = impl Into<String>>) -> figue::D
     }
 }
 
-fn normalize_help_aliases(arguments: &mut [String]) {
+fn normalize_help_aliases(arguments: &mut [String]) -> bool {
     // Derive value-taking flags from the same reflected types that Figue parses.
     // Help aliases never rewrite a prompt/model/filter value or anything after --.
-    let mut value_flags = std::collections::HashSet::new();
+    let mut value_flags = std::collections::HashMap::new();
     collect_value_flags(Cli::SHAPE, &mut value_flags);
     let mut cursor = 0;
+    let mut short_help_list = false;
     while cursor < arguments.len() {
         let argument = &arguments[cursor];
         if argument == "--" {
             break;
         }
-        if value_flags.contains(argument) {
-            cursor += 2;
+        if let Some(optional) = value_flags.get(argument) {
+            let consumes_value = !optional
+                || arguments
+                    .get(cursor + 1)
+                    .is_some_and(|next| !next.starts_with('-'));
+            cursor += if consumes_value { 2 } else { 1 };
             continue;
         }
-        if matches!(argument.as_str(), "?" | "-?") {
+        if argument == "--help=short" {
+            // This pin's boolean built-in needs the actual help flag. Preserve
+            // literal values and anything after -- just like the help aliases.
+            short_help_list = true;
+            arguments[cursor] = "--help".into();
+        } else if matches!(argument.as_str(), "?" | "-?") {
             arguments[cursor] = "--help".into();
         }
         cursor += 1;
@@ -124,11 +137,12 @@ fn normalize_help_aliases(arguments: &mut [String]) {
     {
         arguments[0] = "--version".into();
     }
+    short_help_list
 }
 
 fn collect_value_flags(
     shape: &'static facet::Shape,
-    flags: &mut std::collections::HashSet<String>,
+    flags: &mut std::collections::HashMap<String, bool>,
 ) {
     use facet::{Def, ScalarType, Type, UserType};
     let shape = match shape.def {
@@ -148,14 +162,18 @@ fn collect_value_flags(
                     if value.scalar_type() == Some(ScalarType::Bool) {
                         continue;
                     }
-                    flags.insert(format!("--{}", field.effective_name().replace('_', "-")));
+                    let optional_value = matches!(value.def, Def::Option(_));
+                    flags.insert(
+                        format!("--{}", field.effective_name().replace('_', "-")),
+                        optional_value,
+                    );
                     for attribute in field.attributes {
-                        if attribute.ns == Some("args")
-                            && attribute.key == "alias"
+                        if attribute.ns() == Some("args")
+                            && attribute.key() == "alias"
                             && let Some(figue::Attr::Alias(alias)) =
                                 attribute.get_as::<figue::Attr>()
                         {
-                            flags.insert(format!("--{}", alias.replace('_', "-")));
+                            flags.insert(format!("--{}", alias.replace('_', "-")), optional_value);
                         }
                     }
                 }
@@ -338,32 +356,43 @@ mod tests {
     fn benchmark_omission_differs_from_explicit_no_thinking() {
         for (arguments, expected) in [
             (
-                vec!["benchmark"],
+                vec!["doctor", "benchmark"],
                 vec![ThinkingMode::Direct, ThinkingMode::Thinking],
             ),
             (
-                vec!["benchmark", "--thinking"],
+                vec!["doctor", "benchmark", "--thinking"],
                 vec![ThinkingMode::Thinking],
             ),
             (
-                vec!["benchmark", "--no-thinking"],
+                vec!["doctor", "benchmark", "--no-thinking"],
                 vec![ThinkingMode::Direct],
             ),
         ] {
-            let Command::Benchmark(options) = parsed(&arguments).unwrap().command else {
+            let Command::Doctor(crate::cli::doctor::DoctorCli {
+                command: Some(crate::cli::doctor::DoctorCommand::Benchmark(options)),
+                ..
+            }) = parsed(&arguments).unwrap().command
+            else {
                 panic!("benchmark")
             };
             assert_eq!(options.thinking_modes().unwrap(), expected);
         }
-        let Command::Benchmark(conflict) =
-            parsed(&["benchmark", "--both-thinking-modes", "--no-thinking"])
-                .unwrap()
-                .command
+        let Command::Doctor(crate::cli::doctor::DoctorCli {
+            command: Some(crate::cli::doctor::DoctorCommand::Benchmark(conflict)),
+            ..
+        }) = parsed(&[
+            "doctor",
+            "benchmark",
+            "--both-thinking-modes",
+            "--no-thinking",
+        ])
+        .unwrap()
+        .command
         else {
             panic!("benchmark")
         };
         assert!(conflict.thinking_modes().is_err());
-        assert!(parsed(&["benchmark", "--thinking", "--no-thinking"]).is_err());
+        assert!(parsed(&["doctor", "benchmark", "--thinking", "--no-thinking"]).is_err());
     }
     #[test]
     fn duplicate_and_unknown_arguments_fail_instead_of_becoming_prompt_text() {
@@ -534,6 +563,41 @@ mod tests {
         assert!(options.allow_cpu_fallback);
     }
     #[test]
+    fn liquid_flags_preserve_direct_paths_and_repeatable_literal_variables() {
+        let Command::Prompt(prompt) = parsed(&[
+            "prompt",
+            "--template",
+            "{{ text }}{% image \"photo with spaces.png\" %}",
+            "--var",
+            "text=a=b",
+            "--var",
+            "other=literal",
+            "--render-only",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("Prompt command");
+        };
+        assert!(prompt.prompt.is_empty());
+        assert_eq!(prompt.var, ["text=a=b", "other=literal"]);
+        assert!(prompt.render_only);
+        assert!(prompt.template.unwrap().contains("photo with spaces.png"));
+        let Command::Prompt(prompt) = parsed(&["prompt", "--template-file", "-"]).unwrap().command
+        else {
+            panic!("Prompt command");
+        };
+        assert_eq!(prompt.template_file.as_deref(), Some("-"));
+        let Command::Prompt(prompt) = parsed(&["prompt", "--", "{% image \"literal.png\" %}"])
+            .unwrap()
+            .command
+        else {
+            panic!("Prompt command");
+        };
+        assert!(prompt.template.is_none());
+        assert_eq!(prompt.prompt, ["{% image \"literal.png\" %}"]);
+    }
+    #[test]
     fn version_and_empty_invocation_are_success_outcomes() {
         for args in [
             vec!["--version"],
@@ -548,5 +612,89 @@ mod tests {
             assert!(text.contains("built"));
         }
         assert!(parse(Vec::<String>::new()).unwrap_err().is_help());
+    }
+    #[test]
+    fn daemon_optional_value_uses_the_pinned_figue_three_state_grammar() {
+        let default = crate::cli::serve::default_local_address();
+        for (arguments, expected) in [
+            (vec!["prompt", "Question"], None),
+            (vec!["prompt", "Question", "--no-daemon"], None),
+            (
+                vec!["prompt", "Question", "--daemon"],
+                Some(default.clone()),
+            ),
+            (
+                vec!["prompt", "--daemon", "--", "Question"],
+                Some(default.clone()),
+            ),
+            (
+                vec!["prompt", "--daemon", default.as_str(), "Question"],
+                Some(default.clone()),
+            ),
+        ] {
+            let Command::Prompt(prompt) = parsed(&arguments).unwrap().command else {
+                panic!("prompt");
+            };
+            assert_eq!(prompt.execution.endpoint().unwrap(), expected);
+            assert_eq!(prompt.prompt, ["Question"]);
+        }
+        let equals = format!("--daemon={default}");
+        let Command::Prompt(prompt) = parsed(&["prompt", &equals, "Question"]).unwrap().command
+        else {
+            panic!("prompt");
+        };
+        assert_eq!(prompt.execution.endpoint().unwrap(), Some(default));
+        let Command::Prompt(ambiguous) =
+            parsed(&["prompt", "--daemon", "Question"]).unwrap().command
+        else {
+            panic!("prompt");
+        };
+        assert!(ambiguous.execution.endpoint().is_err());
+        let Command::Prompt(conflict) = parsed(&["prompt", "Question", "--daemon", "--no-daemon"])
+            .unwrap()
+            .command
+        else {
+            panic!("prompt");
+        };
+        assert!(conflict.execution.endpoint().is_err());
+        assert!(parsed(&["prompt", "Question", "--daemon", "--daemon"]).is_err());
+        assert!(parse(["prompt", "--daemon", "-?"]).unwrap_err().is_help());
+        let Command::Prompt(literal) = parsed(&["prompt", "--daemon", "?", "Question"])
+            .unwrap()
+            .command
+        else {
+            panic!("prompt");
+        };
+        assert_eq!(literal.execution.daemon, Some(Some("?".into())));
+    }
+    #[test]
+    fn short_help_does_not_invoke_commands_or_load_models() {
+        for command in ["prompt", "interactive", "decide"] {
+            let figue::DriverError::Help { suggestion, text } =
+                parse([command, "--help=short"]).unwrap_err()
+            else {
+                panic!("requested help");
+            };
+            assert!(suggestion.is_none());
+            assert!(text.contains("--daemon"));
+            assert!(!text.contains("Global options accepted"));
+        }
+    }
+    #[test]
+    fn short_help_preserves_literal_prompt_and_option_values() {
+        let Command::Prompt(prompt) = parsed(&[
+            "prompt",
+            "--system-prompt",
+            "--help=short",
+            "--",
+            "--help=short",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("prompt");
+        };
+        assert_eq!(prompt.system_prompt.as_deref(), Some("--help=short"));
+        assert_eq!(prompt.prompt, ["--help=short"]);
     }
 }

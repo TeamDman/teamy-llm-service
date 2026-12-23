@@ -22,15 +22,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use makepad_ai_llm::{
-    CudaExecRuntime, ExecBackendKind, ExecRuntime, LlamaModel, LlamaSession, LlamaSessionConfig,
-};
 use makepad_ai_llm::cuda_exec::MMV_MAX_COLUMNS;
-use makepad_ai_loader::quant;
 use makepad_ai_llm::{
     BufferUsage, Context, GluOp, Graph, InitParams, TensorId, TensorType, UnaryOp,
     GGML_ROPE_TYPE_IMROPE,
 };
+use makepad_ai_llm::{
+    CudaExecRuntime, ExecBackendKind, ExecRuntime, LlamaModel, LlamaSession, LlamaSessionConfig,
+};
+use makepad_ai_loader::quant;
 
 /// `quant_kind_routes` straight from the CUDA op surface: this module only
 /// compiles on Linux/Windows (main.rs gates it), so no shim is needed.
@@ -219,7 +219,9 @@ fn ds4_butterfly_sum(values: &[f32]) -> f32 {
 
 fn ds4_group(values: &[f32]) -> Ds4Group {
     debug_assert_eq!(values.len(), 32);
-    let amax = values.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+    let amax = values
+        .iter()
+        .fold(0.0f32, |acc, value| acc.max(value.abs()));
     let d_inv = if amax > 0.0 { 127.0f32 / amax } else { 0.0 };
     let d = if d_inv > 0.0 { 1.0f32 / d_inv } else { 0.0 };
     let mut q = [0i8; 32];
@@ -267,10 +269,7 @@ fn q4k_mmq_reference(weights: &[u8], acts: &[f32], k: usize, n: usize, m: usize)
     assert_eq!(weights.len(), n * (k / 256) * 144);
     assert_eq!(acts.len(), k * m);
     let groups_per_column = k / 32;
-    let ds4 = acts
-        .chunks_exact(32)
-        .map(ds4_group)
-        .collect::<Vec<_>>();
+    let ds4 = acts.chunks_exact(32).map(ds4_group).collect::<Vec<_>>();
     assert_eq!(ds4.len(), m * groups_per_column);
 
     let row_bytes = (k / 256) * 144;
@@ -325,7 +324,11 @@ fn q4k_mmq_activations(k: usize, m: usize) -> Vec<f32> {
             } else if col == 1 {
                 // Pairwise exact cancellation stresses the stored sum path.
                 let magnitude = ((i / 2 * 13) % 29 + 1) as f32 * 0.03125;
-                if i & 1 == 0 { magnitude } else { -magnitude }
+                if i & 1 == 0 {
+                    magnitude
+                } else {
+                    -magnitude
+                }
             } else {
                 let hash = mix64(((col as u64) << 32) ^ i as u64 ^ 0xa076_1d64_78bd_642f);
                 let centered = ((hash >> 16) & 0x1ff) as i32 - 256;
@@ -474,8 +477,7 @@ fn dequantize_q5_k_block(block: &[u8], out: &mut [f32]) {
             idx += 1;
         }
         for l in 0..32 {
-            out[idx] =
-                d2 * ((ql[l] >> 4) as f32 + if (qh[l] & u2) != 0 { 16.0 } else { 0.0 }) - m2;
+            out[idx] = d2 * ((ql[l] >> 4) as f32 + if (qh[l] & u2) != 0 { 16.0 } else { 0.0 }) - m2;
             idx += 1;
         }
         is += 2;
@@ -501,7 +503,11 @@ fn compare_tol(
     failures: &mut usize,
 ) {
     if got.len() != want.len() {
-        println!("FAIL {name}: length {} vs expected {}", got.len(), want.len());
+        println!(
+            "FAIL {name}: length {} vs expected {}",
+            got.len(),
+            want.len()
+        );
         *failures += 1;
         return;
     }
@@ -590,12 +596,7 @@ fn run_q4k_mmq_case(
     m: usize,
 ) -> Vec<f32> {
     let mut bench = Bench::new(64 << 20);
-    let w = bench.tensor(
-        "q4k_mmq_w",
-        TensorType::Q4K,
-        &[k as i64, n as i64],
-        weights,
-    );
+    let w = bench.tensor("q4k_mmq_w", TensorType::Q4K, &[k as i64, n as i64], weights);
     let x = bench.tensor(
         "q4k_mmq_x",
         TensorType::F32,
@@ -854,7 +855,11 @@ fn compare_budget(
     failures: &mut usize,
 ) -> f32 {
     if got.len() != want.len() {
-        println!("FAIL {name}: length {} vs expected {}", got.len(), want.len());
+        println!(
+            "FAIL {name}: length {} vs expected {}",
+            got.len(),
+            want.len()
+        );
         *failures += 1;
         return f32::INFINITY;
     }
@@ -882,7 +887,10 @@ fn compare_budget(
         );
         *failures += 1;
     } else {
-        println!("ok   {name}: {acts} acts, max_abs {max_abs:.7}, {:.4}x budget", worst);
+        println!(
+            "ok   {name}: {acts} acts, max_abs {max_abs:.7}, {:.4}x budget",
+            worst
+        );
     }
     worst
 }
@@ -910,16 +918,20 @@ fn iq_kinds_canary(exec: &CudaExecRuntime, failures: &mut usize) {
         };
         let weights = iq_blocks(&mut rng, ty, k, n);
         let row_bytes = weights.len() / n;
-        let name = |route: &str| -> &'static str {
-            Box::leak(format!("{route}_{tag}").into_boxed_str())
-        };
+        let name =
+            |route: &str| -> &'static str { Box::leak(format!("{route}_{tag}").into_boxed_str()) };
 
         // --- dequant: get_rows gathers three rows out of order.
         {
             let idx: [i32; 3] = [n as i32 - 1, 0, (n / 2) as i32];
             let mut bench = Bench::new(128 << 20);
             let w = bench.tensor("iq_w", ty, &[k as i64, n as i64], &weights);
-            let r = bench.tensor("iq_r", TensorType::I32, &[idx.len() as i64], &as_bytes_i32(&idx));
+            let r = bench.tensor(
+                "iq_r",
+                TensorType::I32,
+                &[idx.len() as i64],
+                &as_bytes_i32(&idx),
+            );
             let out = bench
                 .ctx
                 .get_rows(w, r, BufferUsage::Activations)
@@ -929,7 +941,11 @@ fn iq_kinds_canary(exec: &CudaExecRuntime, failures: &mut usize) {
             let mut want = Vec::with_capacity(k * idx.len());
             for &row in &idx {
                 let row = row as usize;
-                want.extend(iq_dequant_row(ty, &weights[row * row_bytes..(row + 1) * row_bytes], k));
+                want.extend(iq_dequant_row(
+                    ty,
+                    &weights[row * row_bytes..(row + 1) * row_bytes],
+                    k,
+                ));
             }
             // Same multiplies in the same order on both sides: exact.
             compare_tol(name("getrows"), got, want, 0.0, 0.0, failures);
@@ -940,7 +956,11 @@ fn iq_kinds_canary(exec: &CudaExecRuntime, failures: &mut usize) {
         // or the comparison stops being able to see a real decode bug.
         let mut rows_f32 = Vec::with_capacity(n);
         for row in 0..n {
-            rows_f32.push(iq_dequant_row(ty, &weights[row * row_bytes..(row + 1) * row_bytes], k));
+            rows_f32.push(iq_dequant_row(
+                ty,
+                &weights[row * row_bytes..(row + 1) * row_bytes],
+                k,
+            ));
         }
         for (route, m) in [("mmv", 5usize), ("gemm", 33usize), ("mmq", 128usize)] {
             if m == 128 && cc.0 < 8 {
@@ -950,7 +970,12 @@ fn iq_kinds_canary(exec: &CudaExecRuntime, failures: &mut usize) {
             let acts = f32s(&mut rng, k * m);
             let mut bench = Bench::new(256 << 20);
             let w = bench.tensor("w", ty, &[k as i64, n as i64], &weights);
-            let x = bench.tensor("x", TensorType::F32, &[k as i64, m as i64], &as_bytes_f32(&acts));
+            let x = bench.tensor(
+                "x",
+                TensorType::F32,
+                &[k as i64, m as i64],
+                &as_bytes_f32(&acts),
+            );
             let out = bench
                 .ctx
                 .mul_mat(w, x, BufferUsage::Activations)
@@ -1008,7 +1033,10 @@ fn iq_kinds_canary(exec: &CudaExecRuntime, failures: &mut usize) {
                 _ => (1e-3f32 + 1e-4 * mag, 0.0f32),
             };
             if taken != route {
-                println!("note {}: kind not verified on {route}, dispatch uses {taken}", name(route));
+                println!(
+                    "note {}: kind not verified on {route}, dispatch uses {taken}",
+                    name(route)
+                );
             }
             compare_tol(name(route), got, want, tol_abs, tol_rel, failures);
         }
@@ -1070,7 +1098,6 @@ fn q4k_mmq_canary(exec: &CudaExecRuntime, failures: &mut usize) {
         println!("FAIL q4k_mmq_tile_tail: boundary max_abs {boundary_max:.7}");
         *failures += 1;
     }
-
 }
 
 fn opcheck_q4k_mmq() -> i32 {
@@ -1094,7 +1121,11 @@ fn opcheck_q4k_mmq() -> i32 {
         failures,
         if failures == 0 { " — ALL GREEN" } else { "" }
     );
-    if failures == 0 { 0 } else { 1 }
+    if failures == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 fn q6k_q_and_scale(block: &[u8], l: usize) -> (i32, i32) {
@@ -1133,10 +1164,7 @@ fn q6k_mmq_reference(weights: &[u8], acts: &[f32], k: usize, n: usize, m: usize)
     assert_eq!(weights.len(), n * (k / 256) * 210);
     assert_eq!(acts.len(), k * m);
     let groups_per_column = k / 32;
-    let d4 = acts
-        .chunks_exact(32)
-        .map(d4_group)
-        .collect::<Vec<_>>();
+    let d4 = acts.chunks_exact(32).map(d4_group).collect::<Vec<_>>();
     assert_eq!(d4.len(), m * groups_per_column);
 
     let row_bytes = (k / 256) * 210;
@@ -1180,12 +1208,7 @@ fn run_q6k_mmq_case(
     m: usize,
 ) -> Vec<f32> {
     let mut bench = Bench::new(64 << 20);
-    let w = bench.tensor(
-        "q6k_mmq_w",
-        TensorType::Q6K,
-        &[k as i64, n as i64],
-        weights,
-    );
+    let w = bench.tensor("q6k_mmq_w", TensorType::Q6K, &[k as i64, n as i64], weights);
     let x = bench.tensor(
         "q6k_mmq_x",
         TensorType::F32,
@@ -1253,7 +1276,6 @@ fn q6k_mmq_canary(exec: &CudaExecRuntime, failures: &mut usize) {
         println!("FAIL q6k_mmq_tile_tail: boundary max_abs {boundary_max:.7}");
         *failures += 1;
     }
-
 }
 
 fn q5k_value(block: &[u8], group: usize, lane: usize) -> i32 {
@@ -1340,14 +1362,7 @@ fn q5k_mmq_canary(exec: &CudaExecRuntime, failures: &mut usize) {
     let acts = q4k_mmq_activations(k, m);
     let want = q5k_mmq_reference(&weights, &acts, k, n, m);
     let got = run_q5k_mmq_case(exec, &weights, &acts, k, n, m);
-    compare_tol(
-        "q5k_mmq_ds4",
-        got,
-        want,
-        3e-3,
-        2e-4,
-        failures,
-    );
+    compare_tol("q5k_mmq_ds4", got, want, 3e-3, 2e-4, failures);
 }
 
 fn opcheck_q5k_mmq() -> i32 {
@@ -1371,7 +1386,11 @@ fn opcheck_q5k_mmq() -> i32 {
         failures,
         if failures == 0 { " — ALL GREEN" } else { "" }
     );
-    if failures == 0 { 0 } else { 1 }
+    if failures == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 fn opcheck_q6k_mmq() -> i32 {
@@ -1395,7 +1414,11 @@ fn opcheck_q6k_mmq() -> i32 {
         failures,
         if failures == 0 { " — ALL GREEN" } else { "" }
     );
-    if failures == 0 { 0 } else { 1 }
+    if failures == 0 {
+        0
+    } else {
+        1
+    }
 }
 
 fn run_mmvq_swiglu_case(
@@ -1485,14 +1508,7 @@ fn mmvq_swiglu_canary(exec: &CudaExecRuntime, failures: &mut usize) {
         if solo.is_none() {
             solo = Some(got[..n].to_vec());
         }
-        compare_tol(
-            "mmvq_swiglu",
-            got,
-            want,
-            3e-3,
-            2e-4,
-            failures,
-        );
+        compare_tol("mmvq_swiglu", got, want, 3e-3, 2e-4, failures);
         println!("     mmvq_swiglu_m{m}: col0 vs solo {drift:.7}");
     }
 }
@@ -1616,13 +1632,7 @@ fn run_cpy_ssm_state_case(exec: &CudaExecRuntime) -> (Vec<f32>, Vec<f32>) {
         .expect("new_state view");
     let new_state_rows = bench
         .ctx
-        .view_2d(
-            new_state,
-            s_width as i64,
-            1,
-            s_width * size_of::<f32>(),
-            0,
-        )
+        .view_2d(new_state, s_width as i64, 1, s_width * size_of::<f32>(), 0)
         .expect("new_state rows");
     let rows = bench.tensor("rows", TensorType::I32, &[1], &as_bytes_i32(&idx));
     let out = bench
@@ -1904,7 +1914,9 @@ fn mmvq_error_report(args: &[String]) -> i32 {
                     // measure, and silently reporting the other route's numbers
                     // under these headings would be worse than saying nothing.
                     if route_act_format(kind, m) != ActFormat::Q81 {
-                        println!("SKIP {tag}/{acts_tag}/k{k}/m{m}: dispatch is not on mul_mat_vec_q");
+                        println!(
+                            "SKIP {tag}/{acts_tag}/k{k}/m{m}: dispatch is not on mul_mat_vec_q"
+                        );
                         continue;
                     }
                     let acts = wide[..k * m].to_vec();
@@ -2086,7 +2098,12 @@ fn run_quant_mul_mat(
     let bytes = weights.len() + acts.len() * 4 + n * m * 4 + (64 << 20);
     let mut bench = Bench::new(bytes);
     let w = bench.tensor("w", ty, &[k as i64, n as i64], weights);
-    let x = bench.tensor("x", TensorType::F32, &[k as i64, m as i64], &as_bytes_f32(acts));
+    let x = bench.tensor(
+        "x",
+        TensorType::F32,
+        &[k as i64, m as i64],
+        &as_bytes_f32(acts),
+    );
     let out = bench
         .ctx
         .mul_mat(w, x, BufferUsage::Activations)
@@ -2141,7 +2158,12 @@ fn quant_matmul_case(
 ) {
     let mut bench = Bench::new(64 << 20);
     let w = bench.tensor("w", ty, &[k as i64, n as i64], weights);
-    let x = bench.tensor("x", TensorType::F32, &[k as i64, m as i64], &as_bytes_f32(acts));
+    let x = bench.tensor(
+        "x",
+        TensorType::F32,
+        &[k as i64, m as i64],
+        &as_bytes_f32(acts),
+    );
     let out = bench
         .ctx
         .mul_mat(w, x, BufferUsage::Activations)
@@ -2184,7 +2206,13 @@ fn quant_matmul_strided_f32_fallback_case(
     );
     let x = bench
         .ctx
-        .view_2d(storage, k as i64, m as i64, stride * std::mem::size_of::<f32>(), 0)
+        .view_2d(
+            storage,
+            k as i64,
+            m as i64,
+            stride * std::mem::size_of::<f32>(),
+            0,
+        )
         .expect("strided mmv activation view");
     let out = bench
         .ctx
@@ -2338,7 +2366,12 @@ fn opcheck() -> i32 {
                 &[k as i64, n as i64],
                 &as_bytes_f32(&wdata),
             );
-            let x = bench.tensor("x", TensorType::F32, &[k as i64, m as i64], &as_bytes_f32(&acts));
+            let x = bench.tensor(
+                "x",
+                TensorType::F32,
+                &[k as i64, m as i64],
+                &as_bytes_f32(&acts),
+            );
             let out = bench
                 .ctx
                 .mul_mat(w, x, BufferUsage::Activations)
@@ -2408,7 +2441,12 @@ fn opcheck() -> i32 {
         let idx = [3i32, 0, 8, 8, 5, 1, 2];
         let mut bench = Bench::new(16 << 20);
         let src = bench.tensor("src", TensorType::Q4K, &[k as i64, n as i64], &table);
-        let rows = bench.tensor("rows", TensorType::I32, &[idx.len() as i64], &as_bytes_i32(&idx));
+        let rows = bench.tensor(
+            "rows",
+            TensorType::I32,
+            &[idx.len() as i64],
+            &as_bytes_i32(&idx),
+        );
         let out = bench
             .ctx
             .get_rows(src, rows, BufferUsage::Activations)
@@ -2444,7 +2482,12 @@ fn opcheck() -> i32 {
             &[width as i64, n_rows as i64],
             &as_bytes_f32(&src_data),
         );
-        let rows = bench.tensor("rows", TensorType::I32, &[n_rows as i64], &as_bytes_i32(&idx));
+        let rows = bench.tensor(
+            "rows",
+            TensorType::I32,
+            &[n_rows as i64],
+            &as_bytes_i32(&idx),
+        );
         let out = bench
             .ctx
             .set_rows(cache, src, rows, BufferUsage::State)
@@ -2559,7 +2602,16 @@ fn opcheck() -> i32 {
         );
         let out = bench
             .ctx
-            .flash_attn_ext(q, k, v, Some(mask), scale, 0.0, 0.0, BufferUsage::Activations)
+            .flash_attn_ext(
+                q,
+                k,
+                v,
+                Some(mask),
+                scale,
+                0.0,
+                0.0,
+                BufferUsage::Activations,
+            )
             .expect("flash_attn_ext");
         let outputs = bench.run(&exec, out, &[out]);
         let got = bytes_to_f32(&outputs[&out]);
@@ -2648,7 +2700,16 @@ fn opcheck() -> i32 {
         );
         let out = bench
             .ctx
-            .flash_attn_ext(q, k, v, Some(mask), scale, 0.0, 0.0, BufferUsage::Activations)
+            .flash_attn_ext(
+                q,
+                k,
+                v,
+                Some(mask),
+                scale,
+                0.0,
+                0.0,
+                BufferUsage::Activations,
+            )
             .expect("fattn_mma");
         let outputs = bench.run(&exec, out, &[out]);
         let got = bytes_to_f32(&outputs[&out]);
@@ -2830,7 +2891,12 @@ fn opcheck() -> i32 {
             &[d as i64, heads as i64, tokens as i64],
             &as_bytes_f32(&x_data),
         );
-        let p = bench.tensor("pos", TensorType::I32, &[(4 * tokens) as i64], &as_bytes_i32(&pos));
+        let p = bench.tensor(
+            "pos",
+            TensorType::I32,
+            &[(4 * tokens) as i64],
+            &as_bytes_i32(&pos),
+        );
         let out = bench
             .ctx
             .rope_multi(
@@ -2915,15 +2981,26 @@ fn opcheck() -> i32 {
         let n = 300usize;
         let x_data = f32s(&mut rng, n);
         for (case_name, op, f) in [
-            ("unary_silu", UnaryOp::Silu, (|x: f32| x / (1.0 + (-x).exp())) as fn(f32) -> f32),
+            (
+                "unary_silu",
+                UnaryOp::Silu,
+                (|x: f32| x / (1.0 + (-x).exp())) as fn(f32) -> f32,
+            ),
             ("unary_exp", UnaryOp::Exp, |x: f32| x.exp()),
             ("unary_neg", UnaryOp::Neg, |x: f32| -x),
-            ("unary_softplus", UnaryOp::SoftPlus, |x: f32| x.exp().ln_1p()),
-            ("unary_sigmoid", UnaryOp::Sigmoid, |x: f32| 1.0 / (1.0 + (-x).exp())),
+            ("unary_softplus", UnaryOp::SoftPlus, |x: f32| {
+                x.exp().ln_1p()
+            }),
+            ("unary_sigmoid", UnaryOp::Sigmoid, |x: f32| {
+                1.0 / (1.0 + (-x).exp())
+            }),
         ] {
             let mut bench = Bench::new(4 << 20);
             let x = bench.tensor("x", TensorType::F32, &[n as i64], &as_bytes_f32(&x_data));
-            let out = bench.ctx.unary(x, op, BufferUsage::Activations).expect("unary");
+            let out = bench
+                .ctx
+                .unary(x, op, BufferUsage::Activations)
+                .expect("unary");
             let outputs = bench.run(&exec, out, &[out]);
             let got = bytes_to_f32(&outputs[&out]);
             let want: Vec<f32> = x_data.iter().map(|&x| f(x)).collect();
@@ -2956,7 +3033,12 @@ fn opcheck() -> i32 {
         let (r, c) = (8usize, 6usize);
         let x_data = f32s(&mut rng, r * c);
         let mut bench = Bench::new(4 << 20);
-        let x = bench.tensor("x", TensorType::F32, &[r as i64, c as i64], &as_bytes_f32(&x_data));
+        let x = bench.tensor(
+            "x",
+            TensorType::F32,
+            &[r as i64, c as i64],
+            &as_bytes_f32(&x_data),
+        );
         let xt = bench.ctx.transpose(x).expect("transpose");
         let out = bench.ctx.cont(xt).expect("cont");
         let outputs = bench.run(&exec, out, &[out]);
@@ -2974,9 +3056,22 @@ fn opcheck() -> i32 {
         let a_data = f32s(&mut rng, ne0 * r_a);
         let b_data = f32s(&mut rng, ne0 * r_b);
         let mut bench = Bench::new(4 << 20);
-        let a = bench.tensor("a", TensorType::F32, &[ne0 as i64, r_a as i64], &as_bytes_f32(&a_data));
-        let b = bench.tensor("b", TensorType::F32, &[ne0 as i64, r_b as i64], &as_bytes_f32(&b_data));
-        let out = bench.ctx.concat(a, b, 1, BufferUsage::Activations).expect("concat");
+        let a = bench.tensor(
+            "a",
+            TensorType::F32,
+            &[ne0 as i64, r_a as i64],
+            &as_bytes_f32(&a_data),
+        );
+        let b = bench.tensor(
+            "b",
+            TensorType::F32,
+            &[ne0 as i64, r_b as i64],
+            &as_bytes_f32(&b_data),
+        );
+        let out = bench
+            .ctx
+            .concat(a, b, 1, BufferUsage::Activations)
+            .expect("concat");
         let outputs = bench.run(&exec, out, &[out]);
         let got = bytes_to_f32(&outputs[&out]);
         let mut want = a_data.clone();
@@ -3075,7 +3170,10 @@ fn opcheck() -> i32 {
             &[d_conv as i64, d_inner as i64],
             &as_bytes_f32(&c_data),
         );
-        let out = bench.ctx.ssm_conv(sx, c, BufferUsage::Activations).expect("ssm_conv");
+        let out = bench
+            .ctx
+            .ssm_conv(sx, c, BufferUsage::Activations)
+            .expect("ssm_conv");
         let outputs = bench.run(&exec, out, &[out]);
         let got = bytes_to_f32(&outputs[&out]);
         let mut want = vec![0.0f32; d_inner * n_t];
@@ -3111,7 +3209,10 @@ fn opcheck() -> i32 {
             &[d_conv as i64, d_inner as i64],
             &as_bytes_f32(&c_data),
         );
-        let conv = bench.ctx.ssm_conv(sx, c, BufferUsage::Activations).expect("ssm_conv");
+        let conv = bench
+            .ctx
+            .ssm_conv(sx, c, BufferUsage::Activations)
+            .expect("ssm_conv");
         let out = bench
             .ctx
             .unary(conv, UnaryOp::Silu, BufferUsage::Activations)
@@ -3140,34 +3241,35 @@ fn opcheck() -> i32 {
                 UnaryOp::Silu,
                 (|x: f32| x / (1.0 + (-x).exp())) as fn(f32) -> f32,
             ),
-            (
-                "unary_mul_sigmoid",
-                UnaryOp::Sigmoid,
-                |x: f32| 1.0 / (1.0 + (-x).exp()),
-            ),
-            (
-                "unary_mul_softplus",
-                UnaryOp::SoftPlus,
-                |x: f32| {
-                    if x > 20.0 {
-                        x
-                    } else {
-                        x.exp().ln_1p()
-                    }
-                },
-            ),
+            ("unary_mul_sigmoid", UnaryOp::Sigmoid, |x: f32| {
+                1.0 / (1.0 + (-x).exp())
+            }),
+            ("unary_mul_softplus", UnaryOp::SoftPlus, |x: f32| {
+                if x > 20.0 {
+                    x
+                } else {
+                    x.exp().ln_1p()
+                }
+            }),
         ] {
             let mut bench = Bench::new(4 << 20);
             let x = bench.tensor("x", TensorType::F32, &[n as i64], &as_bytes_f32(&x_data));
             let g = bench.tensor("g", TensorType::F32, &[n as i64], &as_bytes_f32(&g_data));
-            let u = bench.ctx.unary(x, op, BufferUsage::Activations).expect("unary");
+            let u = bench
+                .ctx
+                .unary(x, op, BufferUsage::Activations)
+                .expect("unary");
             let out = bench
                 .ctx
                 .binary_like_a(makepad_ai_llm::Op::Mul, u, g, BufferUsage::Activations)
                 .expect("mul");
             let outputs = bench.run(&exec, out, &[out]);
             let got = bytes_to_f32(&outputs[&out]);
-            let want: Vec<f32> = x_data.iter().zip(&g_data).map(|(&x, &g)| f(x) * g).collect();
+            let want: Vec<f32> = x_data
+                .iter()
+                .zip(&g_data)
+                .map(|(&x, &g)| f(x) * g)
+                .collect();
             compare(case_name, got, want, 1e-5, &mut failures);
         }
     }
@@ -3184,7 +3286,10 @@ fn opcheck() -> i32 {
         let k_data = f32s(&mut rng, sv * hk * n_t);
         let v_data = f32s(&mut rng, sv * h * n_t);
         let g_data: Vec<f32> = f32s(&mut rng, h * n_t).iter().map(|x| -x.abs()).collect();
-        let beta_data: Vec<f32> = f32s(&mut rng, h * n_t).iter().map(|x| 0.5 + 0.4 * x).collect();
+        let beta_data: Vec<f32> = f32s(&mut rng, h * n_t)
+            .iter()
+            .map(|x| 0.5 + 0.4 * x)
+            .collect();
         let state_data = f32s(&mut rng, sv * sv * h);
         let mut bench = Bench::new(8 << 20);
         let q = bench.tensor(
@@ -3330,10 +3435,22 @@ fn generate(args: &[String]) -> i32 {
         }
     });
     let kv = parse_kv(args);
-    let prompt = kv.get("prompt").cloned().unwrap_or_else(|| "The capital of France is".into());
-    let max_new: usize = kv.get("max-new-tokens").and_then(|v| v.parse().ok()).unwrap_or(32);
-    let prefill_batch: usize = kv.get("prefill-batch-size").and_then(|v| v.parse().ok()).unwrap_or(256);
-    let max_context: u32 = kv.get("max-context").and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let prompt = kv
+        .get("prompt")
+        .cloned()
+        .unwrap_or_else(|| "The capital of France is".into());
+    let max_new: usize = kv
+        .get("max-new-tokens")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let prefill_batch: usize = kv
+        .get("prefill-batch-size")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let max_context: u32 = kv
+        .get("max-context")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8192);
 
     vram_line("before_load");
     let t0 = Instant::now();
@@ -3361,7 +3478,10 @@ fn generate(args: &[String]) -> i32 {
     let load_s = t0.elapsed().as_secs_f64();
     vram_line("after_load");
 
-    let tokens = session.vocab().tokenize(&prompt, true, true).expect("tokenize");
+    let tokens = session
+        .vocab()
+        .tokenize(&prompt, true, true)
+        .expect("tokenize");
     println!("prompt.tokens: {}", tokens.len());
     let t1 = Instant::now();
     if let Err(err) = session.append_tokens(&tokens) {
@@ -3393,7 +3513,13 @@ fn generate(args: &[String]) -> i32 {
     vram_line("after_decode");
 
     println!("generated.token_ids: {generated:?}");
-    println!("generated.text: {:?}", session.vocab().decode_tokens(&generated).unwrap_or_default());
+    println!(
+        "generated.text: {:?}",
+        session
+            .vocab()
+            .decode_tokens(&generated)
+            .unwrap_or_default()
+    );
     println!("load.seconds: {load_s:.3}");
     println!("prefill.seconds: {prefill_s:.3}");
     println!("prefill.tok_s: {:.2}", tokens.len() as f64 / prefill_s);
@@ -3403,7 +3529,10 @@ fn generate(args: &[String]) -> i32 {
     );
     println!("decode.tokens: {}", generated.len());
     println!("decode.seconds: {decode_s:.3}");
-    println!("decode.tok_s: {:.2}", generated.len() as f64 / decode_s.max(1e-9));
+    println!(
+        "decode.tok_s: {:.2}",
+        generated.len() as f64 / decode_s.max(1e-9)
+    );
     println!("e2e.seconds: {:.3}", t1.elapsed().as_secs_f64() + 0.0);
     0
 }
@@ -3450,11 +3579,23 @@ fn bench(args: &[String]) -> i32 {
     });
     let kv = parse_kv(args);
     // llama-bench.cpp:2036 test_gen: decode + synchronize + rand.
-    let prompt_tokens: usize = kv.get("prompt-tokens").and_then(|v| v.parse().ok()).unwrap_or(512);
-    let gen_tokens: usize = kv.get("gen-tokens").and_then(|v| v.parse().ok()).unwrap_or(128);
+    let prompt_tokens: usize = kv
+        .get("prompt-tokens")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let gen_tokens: usize = kv
+        .get("gen-tokens")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(128);
     let repeats: usize = kv.get("repeats").and_then(|v| v.parse().ok()).unwrap_or(5);
-    let prefill_batch: usize = kv.get("prefill-batch-size").and_then(|v| v.parse().ok()).unwrap_or(256);
-    let max_context: u32 = kv.get("max-context").and_then(|v| v.parse().ok()).unwrap_or(8192);
+    let prefill_batch: usize = kv
+        .get("prefill-batch-size")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let max_context: u32 = kv
+        .get("max-context")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8192);
     let prompt = kv.get("prompt").cloned().unwrap_or_else(|| {
         // Deterministic natural prompt padded by repetition to the target
         // token count during tokenization below.
@@ -3484,7 +3625,10 @@ fn bench(args: &[String]) -> i32 {
     let mut tokens: Vec<i32> = Vec::new();
     while tokens.len() < prompt_tokens {
         text.push_str(&prompt);
-        tokens = session.vocab().tokenize(&text, true, true).expect("tokenize");
+        tokens = session
+            .vocab()
+            .tokenize(&text, true, true)
+            .expect("tokenize");
     }
     tokens.truncate(prompt_tokens);
     println!("bench.prompt_tokens: {}", tokens.len());
@@ -3595,7 +3739,10 @@ fn bench(args: &[String]) -> i32 {
     let (ap_med, ap_min, ap_max) = median(&mut tg_after_pp_times);
     let (te_med, te_min, te_max) = median(&mut tg_empty_times);
     println!("bench.prefill.median_s: {p_med:.3} (min {p_min:.3}, max {p_max:.3})");
-    println!("bench.prefill.median_tok_s: {:.1}", prompt_tokens as f64 / p_med);
+    println!(
+        "bench.prefill.median_tok_s: {:.1}",
+        prompt_tokens as f64 / p_med
+    );
     println!("bench.decode.tokens: {gen_tokens}");
     println!("bench.decode.after_pp.median_s: {ap_med:.3} (min {ap_min:.3}, max {ap_max:.3})");
     println!(
@@ -3609,7 +3756,10 @@ fn bench(args: &[String]) -> i32 {
     );
     // Continuity with the previous official line (was greedy-after-pp).
     println!("bench.decode.median_s: {ap_med:.3} (min {ap_min:.3}, max {ap_max:.3})");
-    println!("bench.decode.median_tok_s: {:.2}", gen_tokens as f64 / ap_med);
+    println!(
+        "bench.decode.median_tok_s: {:.2}",
+        gen_tokens as f64 / ap_med
+    );
     0
 }
 
@@ -3620,10 +3770,7 @@ mod tests {
     #[test]
     fn mmq_half_conversion_is_ties_to_even() {
         assert_eq!(f32_to_f16_rne_bits(1.0 + 2f32.powi(-11)), 0x3c00);
-        assert_eq!(
-            f32_to_f16_rne_bits(1.0 + 3.0 * 2f32.powi(-11)),
-            0x3c02
-        );
+        assert_eq!(f32_to_f16_rne_bits(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
         assert_eq!(f32_to_f16_rne_bits(2f32.powi(-25)), 0x0000);
         assert_eq!(f32_to_f16_rne_bits(3.0 * 2f32.powi(-25)), 0x0002);
         assert_eq!(f32_to_f16_rne_bits(65_504.0), 0x7bff);

@@ -6,7 +6,7 @@ use teamy_cancellation::CancellationToken;
 
 pub(super) const MAX_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 
-fn uses_stdin(arguments: &[String]) -> bool {
+pub(super) fn uses_stdin(arguments: &[String]) -> bool {
     arguments.len() == 1 && arguments[0] == "-"
 }
 
@@ -27,7 +27,7 @@ pub(super) async fn resolve_prompt(
     arguments: Vec<String>,
     cancellation: &CancellationToken,
 ) -> Result<String> {
-    cancellation.bail_if_cancelled()?;
+    crate::bail_if_cancelled(cancellation)?;
     if !uses_stdin(&arguments) {
         return Ok(arguments.join(" "));
     }
@@ -45,7 +45,7 @@ pub(super) async fn resolve_prompt(
     tokio::select! {
         result = receiver => result.wrap_err("stdin reader stopped unexpectedly")?,
         _ = super::streaming::wait_cancelled(cancellation) => {
-            cancellation.bail_if_cancelled()?;
+            crate::bail_if_cancelled(cancellation)?;
             unreachable!("cancellation waiter only completes for a cancelled token")
         }
     }

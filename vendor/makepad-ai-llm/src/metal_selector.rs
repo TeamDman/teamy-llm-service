@@ -939,7 +939,10 @@ fn program_mul_mat(
         src1.desc.ty.name(),
         suffix
     );
-    let cache = format!("{}_nsg={}_ne12={}_r2={}_r3={}", base, params.nsg, ne12, r2, r3);
+    let cache = format!(
+        "{}_nsg={}_ne12={}_r2={}_r3={}",
+        base, params.nsg, ne12, r2, r3
+    );
     Ok(program_with_stage(stage(
         MetalStageKind::Main,
         &base,
@@ -1918,10 +1921,10 @@ fn mul_mat_broadcast(src0: &Tensor, src1: &Tensor) -> Result<(i16, i16, i16, i16
     if src0.ne[2] == 0 || src0.ne[3] == 0 {
         return Err("mul_mat src0 broadcast dim is 0".to_string());
     }
-    let r2 = i16::try_from(src1.ne[2] / src0.ne[2])
-        .map_err(|_| "mul_mat r2 exceeds i16".to_string())?;
-    let r3 = i16::try_from(src1.ne[3] / src0.ne[3])
-        .map_err(|_| "mul_mat r3 exceeds i16".to_string())?;
+    let r2 =
+        i16::try_from(src1.ne[2] / src0.ne[2]).map_err(|_| "mul_mat r2 exceeds i16".to_string())?;
+    let r3 =
+        i16::try_from(src1.ne[3] / src0.ne[3]).map_err(|_| "mul_mat r3 exceeds i16".to_string())?;
     Ok((ne12, ne13, r2, r3))
 }
 
@@ -2282,7 +2285,10 @@ mod tests {
             .iter()
             .map(|c| c.idx)
             .collect();
-        assert_eq!(idxs, vec![FC_MUL_MV, FC_MUL_MV + 2, FC_MUL_MV + 3, FC_MUL_MV + 4]);
+        assert_eq!(
+            idxs,
+            vec![FC_MUL_MV, FC_MUL_MV + 2, FC_MUL_MV + 3, FC_MUL_MV + 4]
+        );
     }
 
     #[test]
@@ -2312,7 +2318,10 @@ mod tests {
             .iter()
             .map(|c| c.idx)
             .collect();
-        assert_eq!(idxs, vec![FC_MUL_MV, FC_MUL_MV + 2, FC_MUL_MV + 3, FC_MUL_MV + 4]);
+        assert_eq!(
+            idxs,
+            vec![FC_MUL_MV, FC_MUL_MV + 2, FC_MUL_MV + 3, FC_MUL_MV + 4]
+        );
         for c in program.stages[0].descriptor.constants.iter().skip(1) {
             assert_eq!(c.value, FunctionConstantValue::Int16(1));
         }
