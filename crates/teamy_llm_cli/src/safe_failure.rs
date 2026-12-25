@@ -4,6 +4,8 @@ pub enum SafeFailure {
     Configuration,
     InvalidInput,
     Runtime,
+    #[cfg(delay_cublas)]
+    CudaImports,
 }
 impl SafeFailure {
     #[must_use]
@@ -15,6 +17,12 @@ impl SafeFailure {
             Self::InvalidInput => {
                 "[invalid-input] Invalid command options or request; check command --help and input format"
             }
+            #[cfg(delay_cublas)]
+            Self::CudaImports => concat!(
+                "[runtime] Cannot load ",
+                env!("TEAMY_CUBLAS_DLL"),
+                " or its dependencies. Check CUDA toolkit compatibility and PATH"
+            ),
             Self::Runtime => {
                 "[runtime] Cannot initialize command runtime; check available system resources and diagnostic events"
             }

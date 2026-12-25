@@ -38,6 +38,7 @@ pub async fn run_worker(service: TeamyLlmService, cancellation: CancellationToke
         None
     };
     if let Some(guard) = _runner {
+        crate::resolve_cublas()?;
         guard.retain_until_process_exit();
     }
     run_worker_with_io_routed(

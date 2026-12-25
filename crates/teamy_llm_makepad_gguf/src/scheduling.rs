@@ -54,6 +54,32 @@ struct Request {
     warned_trained: bool,
 }
 impl Request {
+    fn emit_pending(&mut self, tail: &str) {
+        if let Some((id, mut text)) = self.pending_text.take() {
+            text.push_str(tail);
+            self.outbox.push_back(Reply::Token { id, text });
+        }
+    }
+
+    fn needs_chunk_logits(&self, end_of_part: bool) -> bool {
+        // complete_prefill only reads the terminal logits. Keep mixed media
+        // and replay on their existing graph paths.
+        end_of_part
+            || self.image_tokens != 0
+            || self.replay_offset < self.replay_until
+            || self
+                .parts
+                .iter()
+                .any(|part| !matches!(part, PreparedPart::Tokens(_)))
+    }
+
+    fn next_is_last(&self) -> bool {
+        self.job
+            .options
+            .max_new_tokens
+            .is_some_and(|limit| self.generated_ids.len().saturating_add(1) >= limit)
+    }
+
     fn history_len(&self) -> usize {
         self.parts
             .iter()
@@ -793,10 +819,7 @@ impl Worker {
         let decoder = std::mem::replace(&mut request.decoder, self.session.vocab().text_decoder());
         let tail = decoder.finish();
         request.generated_text.push_str(&tail);
-        if let Some((id, mut text)) = request.pending_text.take() {
-            text.push_str(&tail);
-            request.outbox.push_back(Reply::Token { id, text });
-        }
+        request.emit_pending(&tail);
         request
             .outbox
             .push_back(Reply::Done(Ok(GgufGenerationReport {
@@ -963,7 +986,7 @@ impl Worker {
         }
         Ok(())
     }
-    fn ensure_room(&mut self, id: u64, required: usize) -> Result<bool> {
+    fn check_context_limit(&self, id: u64, required: usize) -> Result<()> {
         let strict = self.requests[&id].job.options.strict;
         let trained = self
             .session
@@ -983,6 +1006,12 @@ impl Worker {
                 "Strict request exhausted its {limit}-position context budget"
             );
         }
+        Ok(())
+    }
+
+    fn ensure_room(&mut self, id: u64, required: usize) -> Result<bool> {
+        self.check_context_limit(id, required)?;
+        let strict = self.requests[&id].job.options.strict;
         if required <= self.session.max_context() {
             return Ok(false);
         }
@@ -1138,13 +1167,8 @@ impl Worker {
                     match part {
                         PreparedPart::Tokens(tokens) => {
                             let count = (tokens.len() - request.offset).min(batch);
-                            let output_logits = request.label_ids.is_none()
-                                || request.image_tokens != 0
-                                || request
-                                    .parts
-                                    .iter()
-                                    .any(|part| !matches!(part, PreparedPart::Tokens(_)))
-                                || request.offset + count >= tokens.len();
+                            let output_logits =
+                                request.needs_chunk_logits(request.offset + count >= tokens.len());
                             let logits = self
                                 .session
                                 .prefill_slot_chunk_at_rope_with_outputs(
@@ -1265,23 +1289,39 @@ impl Worker {
             .copied()
             .filter(|id| self.requests[id].phase == Phase::Decode)
             .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        // Each lane already holds the token selected by prefill or the
+        // previous decode. Its last step would only predict a discarded
+        // successor. Keep the original kernel shape whenever a peer needs it.
+        let all_final = ids
+            .iter()
+            .all(|id| self.requests.get(id).is_some_and(Request::next_is_last));
         for &id in &ids {
             // A preceding resize (including allocation recovery) can park the whole captured batch.
-            if self
+            let Some(lane) = self
                 .requests
                 .get(&id)
-                .is_none_or(|request| request.phase != Phase::Decode || request.lane.is_none())
-            {
+                .filter(|request| request.phase == Phase::Decode)
+                .and_then(|request| request.lane)
+            else {
                 return Ok(true);
-            }
-            let lane = self.requests[&id].lane.expect("decode lane");
+            };
             let required = self
                 .table
                 .slot(lane)
-                .expect("decode slot")
+                .ok_or_else(|| eyre!("Missing decode slot {lane}"))?
                 .fill()
                 .saturating_add(1);
-            if let Err(error) = self.ensure_room(id, required) {
+            // A capped token still counts against strict logical context, but
+            // needs no new KV row or resize when the entire batch finishes.
+            let room = if all_final {
+                self.check_context_limit(id, required)
+            } else {
+                self.ensure_room(id, required).map(|_| ())
+            };
+            if let Err(error) = room {
                 self.finish(id, Some(error), "context-memory");
             } else if self.requests[&id].phase != Phase::Decode {
                 return Ok(true);
@@ -1301,57 +1341,75 @@ impl Worker {
         }
         plan.width = plan.slots.len();
         plan.draft_depth = 0;
-        let tokens = plan
+        let requests = plan
             .slots
             .iter()
             .map(|step| {
-                self.requests[&self.active[step.slot].expect("live slot")]
+                self.active
+                    .get(step.slot)
+                    .copied()
+                    .flatten()
+                    .and_then(|id| self.requests.get(&id))
+                    .ok_or_else(|| eyre!("Missing request for decode slot {}", step.slot))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tokens = requests
+            .iter()
+            .map(|request| {
+                request
                     .next_token
-                    .expect("decode token")
+                    .ok_or_else(|| eyre!("Decode request has no selected token"))
             })
-            .collect::<Vec<_>>();
-        let started = Instant::now();
-        for step in &plan.slots {
-            let request = &self.requests[&self.active[step.slot].expect("live slot")];
-            request.traced(|| {
-                tracing::debug!(
-                    batch_width = plan.width,
-                    retained_positions = step.position,
-                    "Request contributes to shared-weight batched decode"
-                )
-            });
-        }
-        let dispatch = self.requests[&self.active[plan.slots[0].slot].expect("live slot")]
-            .job
-            .dispatch
-            .clone();
-        let rows = tracing::dispatcher::with_default(&dispatch, || {
-            let span = tracing::debug_span!("gguf_batched_decode", batch_width = plan.width);
-            for step in &plan.slots {
-                span.follows_from(
-                    self.requests[&self.active[step.slot].expect("live slot")]
-                        .job
-                        .span
-                        .id(),
-                );
+            .collect::<Result<Vec<_>>>()?;
+        let (mut rows, elapsed) = if all_final {
+            (None, 0.0)
+        } else {
+            let started = Instant::now();
+            for (step, request) in plan.slots.iter().zip(&requests) {
+                request.traced(|| {
+                    tracing::debug!(
+                        batch_width = plan.width,
+                        retained_positions = step.position,
+                        "Request contributes to shared-weight batched decode"
+                    )
+                });
             }
-            span.in_scope(|| {
-                self.session
-                    .step_slots(&plan, &tokens)
-                    .map_err(makepad_error)
-            })
-        })?;
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        self.last_width = plan.width;
-        self.max_width = self.max_width.max(plan.width);
-        if plan.width > 1 {
-            self.batched_steps += 1;
-        }
+            let first = requests.first().ok_or_else(|| eyre!("Empty decode plan"))?;
+            let rows = tracing::dispatcher::with_default(&first.job.dispatch, || {
+                let span = tracing::debug_span!("gguf_batched_decode", batch_width = plan.width);
+                for request in &requests {
+                    span.follows_from(request.job.span.id());
+                }
+                span.in_scope(|| {
+                    self.session
+                        .step_slots(&plan, &tokens)
+                        .map_err(makepad_error)
+                })
+            })?;
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            self.last_width = plan.width;
+            self.max_width = self.max_width.max(plan.width);
+            if plan.width > 1 {
+                self.batched_steps += 1;
+            }
+            ensure!(rows.len() == plan.width, "Decode result width mismatch");
+            (Some(rows.into_iter()), elapsed)
+        };
         let stops = self.session.stop_tokens();
-        for ((step, row), token) in plan.slots.iter().zip(rows).zip(tokens) {
-            let id = self.active[step.slot].expect("decoded request");
-            let request = self.requests.get_mut(&id).expect("decoded request");
-            self.table.advance(step.slot, 1).map_err(makepad_error)?;
+        for (step, token) in plan.slots.iter().zip(tokens) {
+            let id = self
+                .active
+                .get(step.slot)
+                .copied()
+                .flatten()
+                .ok_or_else(|| eyre!("Missing decoded lane"))?;
+            let request = self
+                .requests
+                .get_mut(&id)
+                .ok_or_else(|| eyre!("Missing decoded request"))?;
+            if rows.is_some() {
+                self.table.advance(step.slot, 1).map_err(makepad_error)?;
+            }
             request.decode_ms += elapsed;
             let unsigned = usize::try_from(token).map_err(|_| eyre!("Negative generated token"))?;
             let text = request
@@ -1360,12 +1418,14 @@ impl Worker {
                 .ok_or_else(|| eyre!("Model token outside vocabulary"))?;
             request.generated_ids.push(unsigned);
             request.generated_text.push_str(&text);
-            if let Some((id, text)) = request.pending_text.take() {
-                request.outbox.push_back(Reply::Token { id, text });
-            }
             request.pending_text = Some((unsigned, text));
-            request.next_token = Some(request.sample(&row)?);
-            let fill = self.table.slot(step.slot).expect("decoded slot").fill();
+            request.next_token = if let Some(rows) = &mut rows {
+                let row = rows.next().ok_or_else(|| eyre!("Missing decode row"))?;
+                Some(request.sample(&row)?)
+            } else {
+                None
+            };
+            let fill = step.position.saturating_add(1);
             let trained = self
                 .session
                 .model()
@@ -1388,13 +1448,20 @@ impl Worker {
                 .is_some_and(|limit| request.generated_ids.len() >= limit)
             {
                 Some("max-new-tokens")
-            } else if stops.contains(&request.next_token.expect("sampled next")) {
+            } else if request
+                .next_token
+                .is_some_and(|token| stops.contains(&token))
+            {
                 Some("end-of-sequence")
             } else {
                 None
             };
             if let Some(reason) = finished {
                 self.finish(id, None, reason);
+            } else {
+                // Only the last event needs the decoder's trailing bytes.
+                // All other token events are ready before the next GPU step.
+                request.emit_pending("");
             }
         }
         Ok(true)
@@ -1608,6 +1675,54 @@ mod tests {
             warned_trained: false,
         }
     }
+    #[test]
+    fn streaming_flushes_each_event_once_and_attaches_incomplete_utf8_to_the_last() {
+        let mut request = replay_fixture(19);
+        request.emit_pending("");
+        assert!(
+            matches!(request.outbox.pop_front(), Some(Reply::Token {id:76, text}) if text == "pending")
+        );
+        request.emit_pending("");
+        assert!(request.outbox.is_empty());
+        // GPT-2 encodes the leading byte of a three-byte UTF-8 character as U+00E2.
+        let mut decoder = LlamaTextDecoder::new(makepad_ai_llm::LlamaTokenizerKind::Gpt2);
+        request.pending_text = Some((77, decoder.push_piece("\u{e2}")));
+        request.emit_pending(&decoder.finish());
+        assert!(
+            matches!(request.outbox.pop_front(), Some(Reply::Token {id:77, text}) if text == "\u{fffd}")
+        );
+        assert!(request.outbox.is_empty());
+    }
+
+    #[test]
+    fn intermediate_text_chunks_skip_logits_but_keep_terminal_media_and_replay_outputs() {
+        let mut request = replay_fixture(19);
+        assert!(request.needs_chunk_logits(false));
+        request.parts.truncate(1);
+        request.image_tokens = 0;
+        assert!(!request.needs_chunk_logits(false));
+        assert!(request.needs_chunk_logits(true));
+        request.label_ids = Some(vec![32, 33]);
+        assert!(!request.needs_chunk_logits(false));
+        assert!(request.needs_chunk_logits(true));
+        request.restart_prefill();
+        assert!(request.needs_chunk_logits(false));
+    }
+
+    #[test]
+    fn final_prediction_is_discardable_only_at_the_completion_limit() {
+        let mut request = replay_fixture(19);
+        request.job.options.max_new_tokens = None;
+        assert!(!request.next_is_last());
+        request.job.options.max_new_tokens = Some(5);
+        assert!(!request.next_is_last());
+        request.job.options.max_new_tokens = Some(4);
+        assert!(request.next_is_last());
+        request.generated_ids.clear();
+        request.job.options.max_new_tokens = Some(1);
+        assert!(request.next_is_last());
+    }
+
     #[test]
     fn suspension_replay_preserves_next_token_rng_and_encoded_images() {
         let mut request = replay_fixture(19);

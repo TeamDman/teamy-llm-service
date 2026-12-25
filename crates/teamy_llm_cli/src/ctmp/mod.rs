@@ -118,6 +118,7 @@ pub(crate) fn run(flag: &str) -> Result<()> {
                 .with_writer(stderr)
                 .with_ansi(false)
                 .try_init();
+            crate::resolve_cublas()?;
             let service = TeamyLlmService::from_default_dirs()
                 .wrap_err(crate::safe_failure::SafeFailure::Configuration)?;
             let provider = CtmpProvider::new(manifest, service)?;

@@ -361,7 +361,7 @@ impl TeamyLlmService {
         let prepared = decision::prepare_qwen_request(&config, request.as_bytes())
             .map_err(map_invalid_request_error)?;
         let model_dir = self.resolve_model_dir(&ModelSelector::managed(&prepared.model))?;
-        let artifacts = self.inspect_artifacts(&model_dir)?;
+        let artifacts = self.inspect_gguf_files(&model_dir)?;
         let input = vision_input::decode_content(&prepared.content, Some(&cancellation))?;
         let parts = qwen_chat::render_orca_qwen_parts(None, input, ThinkingMode::Direct)?;
         let projector = prepared
@@ -1047,6 +1047,9 @@ impl TeamyLlmService {
             {
                 continue;
             }
+            // Validate both CPU artifacts before evicting an unrelated resident
+            // model. A bad tokenizer or cancelled read need not disturb the GPU.
+            let prepared = self.preflight_gguf(artifacts, context, strict, cancellation)?;
             self.cached_burn_runtimes
                 .lock()
                 .map_err(map_poison)?
@@ -1055,14 +1058,6 @@ impl TeamyLlmService {
                 .lock()
                 .map_err(map_poison)?
                 .clear();
-            let (_, prepared) =
-                self.inspect_generation_artifacts(&artifacts.root, context, strict, cancellation)?;
-            let prepared = prepared.ok_or_else(|| {
-                ServiceError::new(
-                    ServiceErrorKind::Internal,
-                    "Qwen preflight did not return a numerical model",
-                )
-            })?;
             let _span =
                 tracing::debug_span!("llm_load_runtime", provider = "makepad-gguf-cuda").entered();
             let runtime = Arc::new(
@@ -1287,20 +1282,13 @@ impl TeamyLlmService {
             .clone())
     }
 
-    fn inspect_generation_artifacts(
-        &self,
-        model_dir: &Path,
-        context_tokens: Option<u32>,
-        strict: bool,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<(LlmModelArtifacts, Option<GgufPreflight>), ServiceError> {
-        // Structural inspection has an explicit API and never enters the validated cache.
+    /// Look up a validated entry or inspect the directory structure only. First
+    /// use validates the tokenizer alongside the GGUF weights, before caching.
+    fn inspect_gguf_files(&self, model_dir: &Path) -> Result<LlmModelArtifacts, ServiceError> {
         let cached = self
             .inspected_models
             .lock()
-            .map_err(|_| {
-                ServiceError::new(ServiceErrorKind::Internal, "model cache mutex poisoned")
-            })?
+            .map_err(map_poison)?
             .get(model_dir)
             .cloned();
         let artifacts = match cached {
@@ -1310,10 +1298,21 @@ impl TeamyLlmService {
             })?,
         };
         if artifacts.metadata.model_name != ORCA_MODEL_NAME {
-            return self
-                .inspect_artifacts(model_dir)
-                .map(|artifacts| (artifacts, None));
+            return Err(ServiceError::new(
+                ServiceErrorKind::ModelNotPrepared,
+                "Qwen decisions require the Orca GGUF model",
+            ));
         }
+        Ok(artifacts)
+    }
+
+    fn preflight_gguf(
+        &self,
+        artifacts: &LlmModelArtifacts,
+        context_tokens: Option<u32>,
+        strict: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<GgufPreflight, ServiceError> {
         let mut options = GgufLoadOptions::orca_qwen_q4(artifacts.model_path.clone());
         let scheduling = *self.scheduling.lock().map_err(map_poison)?;
         options.max_sequences = scheduling.max_concurrent;
@@ -1324,17 +1323,6 @@ impl TeamyLlmService {
         if let Some(context) = context_tokens {
             options.max_context = context;
         }
-        let resident = self
-            .cached_gguf_runtimes
-            .lock()
-            .map_err(|_| {
-                ServiceError::new(
-                    ServiceErrorKind::Internal,
-                    "GGUF runtime cache mutex poisoned",
-                )
-            })?
-            .get(&artifacts.root)
-            .is_some();
         let token = cancellation
             .map(CancellationToken::child_token)
             .unwrap_or_default();
@@ -1345,27 +1333,18 @@ impl TeamyLlmService {
                     ServiceError::new(ServiceErrorKind::ModelNotPrepared, error.to_string())
                 })
         };
-        let preflight = if resident {
-            validate_tokenizer()?;
-            None
-        } else {
-            let worker_token = token.clone();
-            Some(cpu_preflight::validate_with_preflight(
-                &token,
-                move || {
-                    GgufRuntime::preflight(options, &worker_token).map_err(map_generation_error)
-                },
-                validate_tokenizer,
-            )?)
-        };
+        let worker_token = token.clone();
+        let preflight = cpu_preflight::validate_with_preflight(
+            &token,
+            move || GgufRuntime::preflight(options, &worker_token).map_err(map_generation_error),
+            validate_tokenizer,
+        )?;
         check_cancelled(Some(&token))?;
         self.inspected_models
             .lock()
-            .map_err(|_| {
-                ServiceError::new(ServiceErrorKind::Internal, "model cache mutex poisoned")
-            })?
-            .insert(model_dir.to_path_buf(), artifacts.clone());
-        Ok((artifacts, preflight))
+            .map_err(map_poison)?
+            .insert(artifacts.root.clone(), artifacts.clone());
+        Ok(preflight)
     }
 
     fn inspect_artifacts(&self, model_dir: &Path) -> Result<LlmModelArtifacts, ServiceError> {
@@ -1519,6 +1498,43 @@ pub fn default_prepare_request(model: Option<String>) -> PrepareModelRequest {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+    #[test]
+    fn qwen_rejects_unverified_artifacts_before_populating_caches_or_allocating_cuda() {
+        use teamy_llm_burn_qwen35::model::{
+            HF_CONFIG_FILE_NAME, TOKENIZER_CONFIG_FILE_NAME, TOKENIZER_FILE_NAME, known_llm_model,
+            write_model_metadata,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let service =
+            TeamyLlmService::new(AppHome(root.join("app")), CacheHome(root.join("cache")));
+        let model = known_llm_model(ORCA_MODEL_NAME).unwrap();
+        std::fs::write(root.join(model.model_file_name), b"truncated fixture").unwrap();
+        std::fs::write(root.join(HF_CONFIG_FILE_NAME), b"{}").unwrap();
+        std::fs::write(root.join(TOKENIZER_CONFIG_FILE_NAME), b"{}").unwrap();
+        let tokenizer = root.join(TOKENIZER_FILE_NAME);
+        std::fs::write(&tokenizer, b"invalid JSON").unwrap();
+        write_model_metadata(root, model, false).unwrap();
+
+        let reject = |kind| {
+            let files = service.inspect_gguf_files(root).unwrap();
+            assert!(service.inspected_models.lock().unwrap().is_empty());
+            let error = match service.acquire_gguf_runtime(&files, Some(1024), true, None) {
+                Ok(_) => panic!("fixture unexpectedly loaded"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind, kind);
+            assert!(service.inspected_models.lock().unwrap().is_empty());
+            assert!(service.cached_gguf_runtimes.lock().unwrap().is_empty());
+        };
+        reject(ServiceErrorKind::ModelNotPrepared);
+        // Fix only the tokenizer. The GGUF must still fail its frozen size check.
+        tokenizers::Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default())
+            .save(&tokenizer, false)
+            .unwrap();
+        reject(ServiceErrorKind::BackendUnavailable);
+    }
+
     #[test]
     fn prefill_default_and_explicit_configuration_have_stable_precedence() {
         let temp = tempfile::tempdir().unwrap();

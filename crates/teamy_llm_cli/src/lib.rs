@@ -18,6 +18,37 @@ use std::{env, io::IsTerminal};
 use teamy_cancellation::CtrlCHandler;
 use teamy_llm_service::TeamyLlmService;
 
+/// Resolve cuBLAS in execution owners only, before entering the GPU provider.
+/// The DLL name comes from the same toolkit as the linked import library.
+pub(crate) fn resolve_cublas() -> Result<()> {
+    #[cfg(delay_cublas)]
+    {
+        unsafe extern "C" {
+            fn teamy_resolve_cublas(name: *const std::ffi::c_char) -> i32;
+        }
+        const DLL: &str = env!("TEAMY_CUBLAS_DLL");
+        let name = concat!(env!("TEAMY_CUBLAS_DLL"), "\0");
+        // SAFETY: the linked helper reads a static NUL-terminated import
+        // name, retains no pointer and translates loader failures to HRESULT.
+        let status = unsafe { teamy_resolve_cublas(name.as_ptr().cast()) };
+        if status < 0 {
+            let error = if (status >> 16) & 0x1fff == 7 {
+                std::io::Error::from_raw_os_error(status & 0xffff)
+            } else {
+                std::io::Error::other(format!("HRESULT 0x{status:08X}"))
+            };
+            tracing::error!(
+                dll = DLL,
+                hresult = %format_args!("0x{status:08X}"),
+                %error,
+                "Cannot load cuBLAS"
+            );
+            return Err(error).wrap_err(crate::safe_failure::SafeFailure::CudaImports);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn bail_if_cancelled(
     token: &teamy_cancellation::CancellationToken,
 ) -> std::result::Result<(), teamy_cancellation::CancellationError> {
@@ -119,6 +150,11 @@ pub fn main() -> Result<()> {
         None
     };
     if let Some(guard) = _runner {
+        // Local decisions select their provider from the validated request.
+        // Registry operations and Julia CPU decisions do not need cuBLAS.
+        if !matches!(cli.command, Command::Decide(_) | Command::Model(_)) {
+            resolve_cublas()?;
+        }
         guard.retain_until_process_exit();
     }
     let operation = match &cli.command {

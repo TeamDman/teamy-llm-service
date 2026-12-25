@@ -47,6 +47,9 @@ crossterm.workspace = true
 futures-util.workspace = true
 vox.workspace = true
 
+[build-dependencies]
+cc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -2,6 +2,7 @@
 //! Same resident model/device/cache, text-only scoring, real equal-size chunks;
 //! choice counts and prompt lengths need not match. Other work uses its existing path.
 use super::*;
+use makepad_ai_llm::cuda_exec::MMV_MAX_COLUMNS;
 use makepad_ai_llm::slots::{SlotStep, StepPlan};
 
 fn remaining(request: &Request) -> Option<usize> {
@@ -20,11 +21,19 @@ fn remaining(request: &Request) -> Option<usize> {
         PreparedPart::Image { .. } => None,
     }
 }
+/// Only widths whose solo path uses a dequantized weight slab + cuBLAS
+/// can share that slab at unchanged per-request column counts. The
+/// vendored cuda_exec::real::gemm_quant disables its J=128 MMQ path
+/// for packed lanes, even when each lane is itself a whole tile.
+fn can_share_dequantization(width: usize) -> bool {
+    const MMQ_TILE_COLUMNS: usize = 128;
+    width > MMV_MAX_COLUMNS && !width.is_multiple_of(MMQ_TILE_COLUMNS)
+}
+
 fn common_chunks(candidates: &[(u64, usize)], chunk: usize) -> (Vec<u64>, usize) {
     // Preserve the solo request's chunk boundaries. Dividing its chunk by
     // live width changes the Q8_1/BF16 kernel route and therefore its logits.
-    // Partial tails remain on the solo path; no padding enters recurrent scans.
-    if chunk <= 8 {
+    if !can_share_dequantization(chunk) {
         return (Vec::new(), 0);
     }
     let ids = candidates
@@ -37,6 +46,19 @@ fn common_chunks(candidates: &[(u64, usize)], chunk: usize) -> (Vec<u64>, usize)
     } else {
         (ids, chunk)
     }
+}
+/// When no full chunks can run together, share the next lane's final
+/// weight dequantization with peers that have exactly the same width.
+/// No padding or splitting: either would change the recurrent scan.
+fn matching_tails(candidates: &[(u64, usize)], next: usize, chunk: usize) -> Vec<u64> {
+    if next >= chunk || !can_share_dequantization(next) {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|(_, left)| *left == next)
+        .map(|(id, _)| *id)
+        .collect()
 }
 fn idle_capacity(lengths: &[usize], current: usize) -> Option<usize> {
     if lengths.len() < 2 {
@@ -105,18 +127,23 @@ impl Worker {
         Ok(())
     }
     pub(super) fn prefill_decisions(&mut self, first: u64) -> Result<bool> {
-        if remaining(&self.requests[&first]).is_none() {
+        let Some(next) = remaining(&self.requests[&first]) else {
             return Ok(false);
-        }
+        };
         let candidates = (0..self.active.len())
             .map(|offset| (self.prefill_cursor + offset) % self.active.len())
             .filter_map(|lane| self.active[lane])
             .filter(|id| self.requests[id].phase == Phase::Prefill)
             .filter_map(|id| remaining(&self.requests[&id]).map(|left| (id, left)))
             .collect::<Vec<_>>();
-        let (mut ids, count) = common_chunks(&candidates, self.session.config().prefill_batch_size);
+        let chunk = self.session.config().prefill_batch_size;
+        let (mut ids, mut count) = common_chunks(&candidates, chunk);
         if ids.is_empty() {
-            return Ok(false);
+            ids = matching_tails(&candidates, next, chunk);
+            if ids.len() < 2 {
+                return Ok(false);
+            }
+            count = next;
         }
         for &id in &ids {
             match self.ensure_room(id, required_positions(&self.requests[&id])) {
@@ -233,6 +260,28 @@ mod tests {
         assert_eq!(common_chunks(&[(3, 100)], 32), (vec![], 0));
         assert_eq!(common_chunks(&[(3, 100), (4, 100)], 1), (vec![], 0));
         assert_eq!(common_chunks(&[(3, 100), (4, 100)], 0), (vec![], 0));
+    }
+    #[test]
+    fn full_mmq_tiles_stay_on_the_solo_path_even_with_longer_peers() {
+        for width in [128, 256] {
+            let lanes = [(4, width), (5, width + 1), (6, 2 * width)];
+            assert_eq!(common_chunks(&lanes, width), (vec![], 0));
+            assert_eq!(common_chunks(&lanes, width - 1), (vec![4, 5, 6], width - 1));
+        }
+    }
+    #[test]
+    fn only_equal_gemm_tails_share_a_pass_without_any_padding() {
+        let candidates = [(4, 12), (2, 11), (7, 64), (5, 12)];
+        assert_eq!(matching_tails(&candidates, 12, 64), [4, 5]);
+        assert_eq!(matching_tails(&candidates, 11, 64), [2]); // no peer
+        assert!(matching_tails(&candidates, 64, 64).is_empty());
+        assert!(matching_tails(&candidates, 12, 9).is_empty());
+        for width in [0, 1, 8, 128] {
+            assert!(matching_tails(&[(1, width), (2, width)], width, 256).is_empty());
+        }
+        for width in [9, 12, 63] {
+            assert_eq!(matching_tails(&[(1, width), (2, width)], width, 64), [1, 2]);
+        }
     }
     #[test]
     fn idle_geometry_never_resizes_live_state_and_can_handle_future_growth() {

@@ -36,6 +36,7 @@ arbitrary = { version = "1.4.1", features = ["derive"] }
 base64 = "0.22.1"
 burn = { version = "0.21.0", default-features = false, features = ["cuda", "ndarray", "std", "store", "record-item-custom-serde"] }
 burn-store = "0.21.0"
+cc = "1"
 cloud_terrastodon_ctmp = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp" }
 cloud_terrastodon_ctmp_vox = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/ctmp_vox" }
 cloud_terrastodon_registry = { path = "D:/Repos/Azure/Cloud-Terrastodon/crates/registry" }

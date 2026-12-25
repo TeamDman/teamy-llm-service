@@ -6325,6 +6325,7 @@ name = "teamy_llm_cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "cloud_terrastodon_ctmp",
  "cloud_terrastodon_ctmp_vox",
  "cloud_terrastodon_registry",

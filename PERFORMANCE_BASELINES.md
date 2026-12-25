@@ -29,3 +29,35 @@ row for every completed benchmark run; do not overwrite earlier measurements.
   from the first token to completion.
 - Put the Git commit, build profile, model, prompt/token cap, cache state, and any material
   environmental change in the comment. Use ISO 8601 timestamps with the UTC offset.
+
+## Qwen release CLI on 2026-12-25
+
+Each row below is a completed `doctor benchmark` invocation. Time is the
+first process sample for that invocation on the shared RTX 4090. The first
+request in the process is followed by the stated number of resident
+repeats. The exact queue prompt was “In three concise sentences, explain
+why a queue can decouple two programs.” All runs used
+`--model qwen3.8-27b-uncensored-q4-k-m --no-thinking --strict --context-tokens 1024 --max-new-tokens 24 --timeout-ms 120000`.
+The current command reports `(token count - 1) / (completion - first token)`
+for decode throughput. All runs used local weights with the normal Windows
+filesystem cache. See [measurements and reproducible commands](docs/qwen-performance.md).
+
+| Datetime (America/Toronto) | Mode | TTFT (s) | Completion (s) | Tokens/s | Comment |
+| --- | --- | ---: | ---: | ---: | --- |
+| 2026-12-25T05:53:33-05:00 | direct | 4.511 | 5.018 | 45.365 | Release base1 from `2f01695`, original pilot, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 5 warm medians 0.191 s / 0.713 s / 44.293 tok/s. |
+| 2026-12-25T06:09:44-05:00 | direct | 7.650 | 8.217 | 40.550 | Release delay from `2f01695`, DLL pilot, CLI SHA-256 prefix `eb406f5704e1`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 5 warm medians 0.203 s / 0.777 s / 41.038 tok/s. |
+| 2026-12-25T06:18:23-05:00 | direct | 4.927 | 5.439 | 44.932 | Release phase1 from `2f01695`, scheduler pilot, CLI SHA-256 prefix `2029e45f6c7e`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 5 warm medians 0.192 s / 0.686 s / 46.301 tok/s. |
+| 2026-12-25T06:31:09-05:00 | direct | 10.222 | 10.758 | 42.900 | Release b2 from `2f01695`, expanded fixtures, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.202 s / 0.744 s / 42.076 tok/s. |
+| 2026-12-25T07:01:07-05:00 | direct | 5.688 | 6.185 | 46.256 | Release realA from `2f01695`, control series, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.187 s / 0.698 s / 45.345 tok/s. |
+| 2026-12-25T07:02:34-05:00 | direct | 5.798 | 6.335 | 42.856 | Release realB from `2f01695`, before tail batching, CLI SHA-256 prefix `981192e96d2f`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.168 s / 0.700 s / 43.259 tok/s. |
+| 2026-12-25T07:03:57-05:00 | direct | 5.683 | 6.201 | 44.361 | Release realC from `2f01695`, before tail batching, CLI SHA-256 prefix `981192e96d2f`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.168 s / 0.691 s / 44.419 tok/s. |
+| 2026-12-25T07:05:18-05:00 | direct | 5.613 | 6.129 | 44.520 | Release realD from `2f01695`, control series, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.188 s / 0.703 s / 44.572 tok/s. |
+| 2026-12-25T07:21:51-05:00 | direct | 4.617 | 5.118 | 45.941 | Release mainA from `2f01695`, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.187 s / 0.688 s / 45.891 tok/s. |
+| 2026-12-25T07:25:06-05:00 | direct | 5.461 | 6.000 | 42.621 | Release mainB2 from `2f01695`, paired tails, CLI SHA-256 prefix `df3906d1d343`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Later daemon run interrupted, excluded from pooled results. Next 7 warm medians 0.166 s / 0.687 s / 44.671 tok/s. |
+| 2026-12-25T07:29:27-05:00 | direct | 5.248 | 5.780 | 43.237 | Release mainB3 from `2f01695`, paired tails, CLI SHA-256 prefix `df3906d1d343`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.166 s / 0.687 s / 44.349 tok/s. |
+| 2026-12-25T07:30:45-05:00 | direct | 4.603 | 5.119 | 44.636 | Release mainC from `2f01695`, paired tails, CLI SHA-256 prefix `df3906d1d343`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.165 s / 0.659 s / 46.401 tok/s. |
+| 2026-12-25T07:32:17-05:00 | direct | 4.842 | 5.336 | 46.566 | Release mainD from `2f01695`, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.187 s / 0.699 s / 44.924 tok/s. |
+| 2026-12-25T07:52:40-05:00 | direct | 4.703 | 5.212 | 45.129 | Release postA from `2f01695`, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.186 s / 0.687 s / 45.979 tok/s. |
+| 2026-12-25T07:55:40-05:00 | direct | 5.275 | 5.797 | 44.055 | Release postB from `2f01695`, tile guard, CLI SHA-256 prefix `518268bd87f2`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.167 s / 0.682 s / 44.743 tok/s. |
+| 2026-12-25T07:56:57-05:00 | direct | 4.896 | 5.423 | 43.586 | Release postC from `2f01695`, tile guard, CLI SHA-256 prefix `518268bd87f2`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.165 s / 0.674 s / 45.233 tok/s. |
+| 2026-12-25T07:58:57-05:00 | direct | 5.113 | 5.619 | 45.442 | Release postD2 from `2f01695`, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.189 s / 0.700 s / 45.072 tok/s. |

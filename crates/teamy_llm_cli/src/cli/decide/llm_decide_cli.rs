@@ -339,6 +339,7 @@ impl DecisionEngine {
         cancellation: CancellationToken,
     ) -> Result<DecideOutput> {
         if teamy_llm_service::decision::is_qwen_request(&self.config, bytes)? {
+            crate::resolve_cublas()?;
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -655,6 +656,9 @@ pub fn run(
             &teamy_llm_service::decision::decode_request(&bytes)?,
         ))
     };
+    // Flush the answer before a local runner releases its mapped weights.
+    // The runner lock and normal synchronous teardown still cover process exit.
+    let mut local_engine;
     let output = if let Some(address) = options.execution.endpoint()? {
         let config = options.decision_config(true)?;
         let request_json = String::from_utf8(bytes).wrap_err("request must be UTF-8 JSON")?;
@@ -670,19 +674,21 @@ pub fn run(
                 &mut crate::remote_logging::replay,
             ))?
     } else {
-        let mut engine = DecisionEngine::new(options)?;
-        engine.evaluate_json(&bytes, cancellation.clone())?
+        local_engine = DecisionEngine::new(options)?;
+        local_engine.evaluate_json(&bytes, cancellation.clone())?
     };
     crate::bail_if_cancelled(&cancellation)?;
     let mut stdout = io::stdout().lock();
     match output_format {
-        OutputFormat::Text => presentation.expect("text context").write_text(
-            &mut stdout,
-            &output,
-            io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
-        ),
+        OutputFormat::Text => presentation
+            .ok_or_else(|| eyre!("Missing text presentation"))?
+            .write_text(
+                &mut stdout,
+                &output,
+                io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+            ),
         OutputFormat::Tsv => presentation
-            .expect("tabular context")
+            .ok_or_else(|| eyre!("Missing TSV presentation"))?
             .write_tsv(&mut stdout, &output),
         OutputFormat::Json => write_json(&mut stdout, &output),
         OutputFormat::Csv => unreachable!("validated output format"),
