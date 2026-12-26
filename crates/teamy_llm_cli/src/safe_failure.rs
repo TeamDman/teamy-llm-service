@@ -3,6 +3,7 @@
 pub enum SafeFailure {
     Configuration,
     InvalidInput,
+    Video(&'static str),
     Runtime,
     #[cfg(delay_cublas)]
     CudaImports,
@@ -14,6 +15,7 @@ impl SafeFailure {
             Self::Configuration => {
                 "[configuration] Cannot initialize configuration; check home/cache settings and command --help"
             }
+            Self::Video(message) => message,
             Self::InvalidInput => {
                 "[invalid-input] Invalid command options or request; check command --help and input format"
             }

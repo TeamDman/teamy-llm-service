@@ -12,6 +12,9 @@ pub struct ServeCli {
     /// Local service address. This command keeps model runtimes resident.
     #[facet(args::named, default = default_local_address())]
     pub address: String,
+    /// Enable OneVision sessions with this pinned cache. Requires an idle runner without prewarming.
+    #[facet(args::named)]
+    pub onevision_cache: Option<std::path::PathBuf>,
     /// Explicit model to prewarm before accepting requests. Omit for lazy loading.
     #[facet(flatten, default)]
     pub selection: ModelSelectionArgs,
@@ -98,12 +101,24 @@ impl ServeCli {
 
     async fn run(self, service: TeamyLlmService, cancellation: CancellationToken) -> Result<()> {
         validate_local_address(&self.address)?;
+        let prewarm = self.selection.model.is_some() || self.selection.model_dir.is_some();
+        ensure!(
+            !prewarm || self.onevision_cache.is_none(),
+            crate::safe_failure::SafeFailure::Video(
+                "[video-resident] serve --onevision-cache requires an idle runner. Omit --model and --model-dir"
+            )
+        );
+        let service = match self.onevision_cache {
+            Some(cache) => service.with_onevision(cache).wrap_err(crate::safe_failure::SafeFailure::Video(
+                "[video-cache] check --onevision-cache and verify pinned assets with scripts/onevision-assets.py verify --cache PATH",
+            ))?,
+            None => service,
+        };
         self.selection.to_selector()?;
         ensure!(
             self.context_tokens != Some(0),
             "--context-tokens must be at least 1"
         );
-        let prewarm = self.selection.model.is_some() || self.selection.model_dir.is_some();
         ensure!(
             self.context_tokens.is_none() || prewarm,
             "serve --context-tokens requires an explicit --model or --model-dir to prewarm"

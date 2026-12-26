@@ -61,6 +61,7 @@ teamy-cancellation = { version = "=0.8.5", features = ["async", "deferral", "fac
 tempfile = "3.20.0"
 tokio = { version = "1.49.0", features = ["full"] }
 tokenizers = { version = "0.22.0", default-features = false, features = ["onig"] }
+xml-rs = "=0.8.28"
 tracing = "0.1.41"
 tracing-error = "=0.2.1"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }

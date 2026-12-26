@@ -6426,6 +6426,7 @@ dependencies = [
 name = "teamy_llm_service"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "eyre",
  "humantime",
  "image",
@@ -6445,6 +6446,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "xml-rs",
 ]
 
 [[package]]

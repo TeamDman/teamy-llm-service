@@ -1,0 +1,10 @@
+{
+  "purpose": "Synthetic qualification only. Includes an opaque TestPyPI decoder. Never mount in the GPU service.",
+  "files": [
+    {"path":"codec/cpython-3.11.18+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz","size":28534998,"sha256":"5f30d27b1b62ad31d6a229d8da25a8d331fecde5ee64f8aef0ed53be0dadd0a3","url":"https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"},
+    {"path":"codec/codec_video_prep-0.3.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl","size":26449630,"sha256":"b76c2b96f91bead7304f609c7e169368cb4f6b4bb22e951ef1fee448ae700931","url":"https://test-files.pythonhosted.org/packages/21/f1/307dd90673d523d55a419174c5794d407700f0632226b372ac6e3e831e0a/codec_video_prep-0.3.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"},
+    {"path":"codec/numpy-1.26.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl","size":18252005,"sha256":"666dbfb6ec68962c033a450943ded891bed2d54e6755e35e5835d63f4f6931d5","url":"https://files.pythonhosted.org/packages/3a/d0/edc009c27b406c4f9cbc79274d6e46d634d139075492ad055e3d68445925/numpy-1.26.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"},
+    {"path":"codec/pillow-12.2.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl","size":8088188,"sha256":"8bd7903a5f2a4545f6fd5935c90058b89d30045568985a71c79f5fd6edf9b91e","url":"https://files.pythonhosted.org/packages/d3/f1/00b7278c7dd52b17ad4329153748f87b6756ec195ff786c2bdf12518337d/pillow-12.2.0-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"},
+    {"path":"codec/pyyaml-6.0.3-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl","size":806638,"sha256":"b8bb0864c5a28024fac8a632c443c87c5aa6f215c0b126c449ae1a150412f31d","url":"https://files.pythonhosted.org/packages/71/60/917329f640924b18ff085ab889a11c763e0b573da888e8404ff486657602/pyyaml-6.0.3-cp311-cp311-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"}
+  ]
+}

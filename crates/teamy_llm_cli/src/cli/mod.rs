@@ -17,6 +17,7 @@ pub mod serve;
 pub mod status;
 pub mod stop;
 pub mod tokens;
+pub mod video;
 
 pub use command::Command;
 use facet::Facet;

@@ -1,6 +1,7 @@
 use crate::cli::{
     decide::DecideCli, doctor::DoctorCli, interactive::InteractiveCli, model::ModelCli,
     prompt::PromptCli, serve::ServeCli, status::StatusCli, stop::StopCli, tokens::TokensCli,
+    video::VideoCli,
 };
 use facet::Facet;
 #[derive(Debug, Facet)]
@@ -24,4 +25,6 @@ pub enum Command {
     Interactive(InteractiveCli),
     /// Count tokens for text, a file, or stdin without loading model weights.
     Tokens(TokensCli),
+    /// Observe a local clip or timestamped screenshots with the opt-in OneVision pilot.
+    Video(VideoCli),
 }

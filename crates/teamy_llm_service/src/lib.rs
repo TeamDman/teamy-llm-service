@@ -46,6 +46,7 @@ pub mod request_logs;
 pub mod runtime_status;
 mod token_count;
 mod tokenizer_cache;
+pub mod video;
 mod vision_input;
 mod vision_projector;
 
@@ -149,6 +150,7 @@ pub struct TeamyLlmService {
     scheduling: Arc<Mutex<SchedulingConfig>>,
     generation_queues: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     decision_actor: decision::DecisionActor,
+    onevision_cache: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +274,7 @@ impl TeamyLlmService {
             gpu_queue,
             scheduling: Arc::new(Mutex::new(SchedulingConfig::default())),
             decision_actor,
+            onevision_cache: None,
             generation_queues: Arc::new(Mutex::new(HashMap::new())),
         }
     }

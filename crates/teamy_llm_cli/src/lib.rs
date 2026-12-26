@@ -152,7 +152,10 @@ pub fn main() -> Result<()> {
     if let Some(guard) = _runner {
         // Local decisions select their provider from the validated request.
         // Registry operations and Julia CPU decisions do not need cuBLAS.
-        if !matches!(cli.command, Command::Decide(_) | Command::Model(_)) {
+        if !matches!(
+            cli.command,
+            Command::Decide(_) | Command::Model(_) | Command::Video(_)
+        ) {
             resolve_cublas()?;
         }
         guard.retain_until_process_exit();
@@ -167,6 +170,7 @@ pub fn main() -> Result<()> {
         Command::Interactive(_) => "interactive",
         Command::Decide(_) => "decide",
         Command::Tokens(_) => "tokens",
+        Command::Video(_) => "video",
     };
     tracing::debug!(command = operation, "Dispatching command");
     let started = std::time::Instant::now();
@@ -211,6 +215,10 @@ pub fn main() -> Result<()> {
                 }
                 Command::Decide(_) => {
                     unreachable!("decide was dispatched before service construction")
+                }
+                Command::Video(args) => {
+                    args.invoke(service, requested_output, cancellation.clone())
+                        .await?
                 }
                 Command::Tokens(args) => {
                     args.invoke(&service, requested_output, cancellation.clone())

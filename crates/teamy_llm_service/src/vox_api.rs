@@ -9,6 +9,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use super::video::{
+    VideoBackendFailure, VideoDaemonRequest, VideoEvent, VideoResult, VideoSink, VideoSource,
+};
 use super::{
     ModelDefaultInfo, ResidentMemoryReport,
     decision::{DecideOutput, DecisionConfig},
@@ -84,6 +87,14 @@ pub trait TeamyLlm {
         cancellation: vox::Rx<()>,
         logs: vox::Tx<RemoteLogEvent>,
     ) -> Result<GenerateResult, ServiceError>;
+    /// An opt-in, bounded duplex observation session on the local GPU.
+    async fn video(
+        &self,
+        inputs: vox::Rx<VideoDaemonRequest>,
+        events: vox::Tx<VideoEvent>,
+        cancellation: vox::Rx<()>,
+        logs: vox::Tx<RemoteLogEvent>,
+    ) -> Result<VideoResult, ServiceError>;
     /// Julia uses its numerical owner; Qwen shares the generation scheduler and weights.
     async fn decide(
         &self,
@@ -94,6 +105,15 @@ pub trait TeamyLlm {
 }
 
 impl TeamyLlm for TeamyLlmService {
+    async fn video(
+        &self,
+        inputs: vox::Rx<VideoDaemonRequest>,
+        events: vox::Tx<VideoEvent>,
+        cancellation: vox::Rx<()>,
+        logs: vox::Tx<RemoteLogEvent>,
+    ) -> Result<VideoResult, ServiceError> {
+        video_over_vox(self.clone(), inputs, events, cancellation, logs, None, None).await
+    }
     async fn conversation_version(&self) -> u32 {
         1
     }
@@ -280,6 +300,25 @@ struct ServingTeamyLlm {
 }
 
 impl TeamyLlm for ServingTeamyLlm {
+    async fn video(
+        &self,
+        inputs: vox::Rx<VideoDaemonRequest>,
+        events: vox::Tx<VideoEvent>,
+        cancellation: vox::Rx<()>,
+        logs: vox::Tx<RemoteLogEvent>,
+    ) -> Result<VideoResult, ServiceError> {
+        let active = self.active.begin(&self.shutdown)?;
+        video_over_vox(
+            self.service.clone(),
+            inputs,
+            events,
+            cancellation,
+            logs,
+            Some(self.shutdown.clone()),
+            Some(active),
+        )
+        .await
+    }
     async fn conversation_version(&self) -> u32 {
         1
     }
@@ -676,6 +715,47 @@ where
     result
 }
 
+// Facet's pinned argument tuple supports four entries. Keep independent
+// control and log channels, carrying Start before observations on the input.
+async fn video_over_vox(
+    service: TeamyLlmService,
+    mut inputs: vox::Rx<VideoDaemonRequest>,
+    events: vox::Tx<VideoEvent>,
+    cancellation: vox::Rx<()>,
+    logs: vox::Tx<RemoteLogEvent>,
+    shutdown: Option<CancellationToken>,
+    active: Option<ActiveGeneration>,
+) -> Result<VideoResult, ServiceError> {
+    let cancelled = cancelled_for_call(Some(cancellation), shutdown);
+    tokio::pin!(cancelled);
+    let first = tokio::select! {
+        value = VideoDaemonRequest::receive(&mut inputs) => value?,
+        reason = &mut cancelled => return Err(ServiceError::new(ServiceErrorKind::Cancelled, reason)),
+    };
+    let Some(VideoDaemonRequest::Start { config, log_filter }) = first else {
+        return Err(ServiceError::new(
+            ServiceErrorKind::InvalidRequest,
+            "video session requires Start before observations",
+        ));
+    };
+    with_request_logs(log_filter, logs, |span| {
+        run_cancellable_job(
+            move |token| {
+                service.run_video(
+                    config,
+                    VideoSource::Daemon(inputs),
+                    VideoSink::Daemon(events),
+                    token,
+                )
+            },
+            cancelled,
+            active,
+        )
+        .instrument(span)
+    })
+    .await
+}
+
 async fn decide_over_vox(
     service: TeamyLlmService,
     config: DecisionConfig,
@@ -685,7 +765,7 @@ async fn decide_over_vox(
     active: Option<ActiveGeneration>,
 ) -> Result<DecideOutput, ServiceError> {
     let runtime = tokio::runtime::Handle::current();
-    run_decision_job(
+    run_cancellable_job(
         move |token| runtime.block_on(service.decide_json(config, request, token)),
         cancelled_for_call(Some(cancellation), shutdown),
         active,
@@ -693,9 +773,9 @@ async fn decide_over_vox(
     .await
 }
 
-/// Retain a completion lease until a finite cooperative numerical job finishes,
+/// Retain a completion lease until a cooperative daemon job finishes,
 /// including when its async RPC handler has been aborted or disconnected.
-async fn run_decision_job<T, Work, Cancelled>(
+async fn run_cancellable_job<T, Work, Cancelled>(
     work: Work,
     cancelled: Cancelled,
     active: Option<ActiveGeneration>,
@@ -721,8 +801,15 @@ where
         result = &mut job => result,
         reason = cancelled => {
             token.request_cancel(&reason);
-            let _finished = job.await;
+            let finished = job.await;
             guard.armed = false;
+            // Cancellation can still leave an owned video worker on the GPU.
+            // Preserve this operator action even when the cancel signal won.
+            match finished {
+                Ok(Err(error)) if VideoBackendFailure::Cleanup.matches(&error) => return Err(error),
+                Err(error) => tracing::error!(%error, "daemon job failed during cancellation"),
+                _ => {}
+            }
             return Err(ServiceError::new(ServiceErrorKind::Cancelled, reason));
         }
     };
@@ -730,7 +817,7 @@ where
     reply.map_err(|error| {
         ServiceError::new(
             ServiceErrorKind::Internal,
-            format!("daemon decision waiter failed: {error}"),
+            format!("daemon worker failed: {error}"),
         )
     })?
 }
@@ -1002,7 +1089,7 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
         let (permit_tx, permit_rx) = std::sync::mpsc::channel();
-        let task = tokio::spawn(run_decision_job(
+        let task = tokio::spawn(run_cancellable_job(
             move |token| {
                 started_tx.send(token.clone()).unwrap();
                 while !token.is_cancelled() {
@@ -1042,10 +1129,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_video_teardown_survives_explicit_daemon_cancellation() {
+        let outcome = run_cancellable_job(
+            |token| {
+                tokio::runtime::Handle::current().block_on(token.cancelled());
+                Err::<VideoResult, _>(ServiceError::new(
+                    ServiceErrorKind::BackendUnavailable,
+                    VideoBackendFailure::Cleanup.message(),
+                ))
+            },
+            std::future::ready("cancelled by test".to_string()),
+            None,
+        )
+        .await;
+        assert!(outcome.is_err_and(|e| VideoBackendFailure::Cleanup.matches(&e)));
+    }
+
+    #[tokio::test]
     async fn decision_explicit_cancellation_waits_for_numerical_completion() {
         let completed = Arc::new(AtomicBool::new(false));
         let observed = completed.clone();
-        let error = run_decision_job(
+        let error = run_cancellable_job(
             move |token| {
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 while !token.is_cancelled() && std::time::Instant::now() < deadline {
@@ -1072,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn decision_failure_preserves_its_domain_error_kind() {
-        let error = run_decision_job::<usize, _, _>(
+        let error = run_cancellable_job::<usize, _, _>(
             |_| {
                 Err(ServiceError::new(
                     ServiceErrorKind::InvalidRequest,

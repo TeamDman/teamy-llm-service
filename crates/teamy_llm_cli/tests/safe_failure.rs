@@ -90,3 +90,60 @@ fn invalid_provider_configuration_never_implies_allocation_failure() {
     assert!(!stderr.contains("SECRET"));
     assert!(!capture.contains("SECRET"));
 }
+
+#[test]
+fn video_cannot_be_enabled_with_text_prewarming() -> eyre::Result<()> {
+    for selection in ["--model", "--model-dir"] {
+        let (output, capture) = failure(
+            &[
+                "serve",
+                "--onevision-cache",
+                "FAKE_ARG_SECRET",
+                selection,
+                "FAKE_ARG_SECRET",
+            ],
+            "debug",
+        );
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        for record in [String::from_utf8(output.stderr)?, capture] {
+            assert!(record.contains("[video-resident]"), "{record}");
+            assert!(!record.contains("SECRET"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn video_rejects_unsupported_inputs_and_redacts_caller_data() -> eyre::Result<()> {
+    for (args, category) in [
+        (
+            vec!["--stream", "--question", "FAKE_ARG_SECRET"],
+            "[invalid-input]",
+        ),
+        (vec!["--clip", "FAKE_ARG_SECRET.mp4"], "[invalid-input]"),
+        (
+            vec!["--stream", "--context-tokens", "4097"],
+            "[invalid-input]",
+        ),
+        (vec!["--stream", "--answer-tokens", "0"], "[invalid-input]"),
+        (vec!["--frame", "7=FAKE_ARG_SECRET.png"], "[video-cache]"),
+    ] {
+        let mut invocation = vec![
+            "video",
+            "--onevision-cache",
+            "FAKE_ARG_SECRET_MISSING_CACHE",
+        ];
+        invocation.extend(args);
+        let (output, capture) = failure(&invocation, "debug");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        for record in [stderr, capture] {
+            assert!(record.contains(category), "{record}");
+            assert!(!record.contains("SECRET"));
+            assert!(!record.contains("decide --help"));
+        }
+    }
+    Ok(())
+}

@@ -77,6 +77,7 @@ pub(crate) fn command_owns_execution(command: &crate::cli::Command) -> eyre::Res
     use crate::cli::{Command, model::ModelCommand};
     Ok(match command {
         Command::Serve(_) => true,
+        Command::Video(args) => args.endpoint()?.is_none(),
         Command::Prompt(args) => !args.render_only && args.execution.endpoint()?.is_none(),
         Command::Decide(args) => args.command.is_none() && args.execution.endpoint()?.is_none(),
         Command::Doctor(args) => args.command.is_some(),

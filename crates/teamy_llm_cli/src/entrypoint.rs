@@ -89,6 +89,13 @@ pub(crate) fn default_failure_message(error: &eyre::Report) -> &'static str {
     if let Some(error) = error.downcast_ref::<crate::runner_lock::RunnerLockError>() {
         return error.message();
     }
+    // A video-specific hint is safe even when the cause carries an untrusted
+    // ServiceError. The general provider categories refer to other subcommands.
+    if let Some(crate::safe_failure::SafeFailure::Video(message)) =
+        error.downcast_ref::<crate::safe_failure::SafeFailure>()
+    {
+        return message;
+    }
     if let Some(message) = crate::service_failure::message(error)
         .or_else(|| crate::safe_failure::typed_failure_message(error))
     {
@@ -107,6 +114,17 @@ pub(crate) fn default_failure_message(error: &eyre::Report) -> &'static str {
 mod failure_exit_tests {
     use super::*;
     use teamy_llm_core::{ServiceError, ServiceErrorKind};
+    #[test]
+    fn video_hint_takes_priority_over_unrelated_decision_guidance() {
+        let message = "[invalid-input] use video --help";
+        let error = eyre::Report::new(ServiceError::new(
+            ServiceErrorKind::InvalidRequest,
+            "UNTRUSTED ARGUMENT",
+        ))
+        .wrap_err(crate::safe_failure::SafeFailure::Video(message));
+        assert_eq!(default_failure_message(&error), message);
+    }
+
     #[test]
     fn injected_failures_report_reviewed_categories_and_fail_the_process() {
         for kind in [

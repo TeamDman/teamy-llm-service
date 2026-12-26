@@ -224,6 +224,14 @@ uses the existing CUDA toolkit and fails if native kernels cannot be built. See
 [performance analysis](https://teamdman.github.io/teamy-docs/performance-analysis.html) for the
 template and profiler practices behind these captures.
 
+### Observe synthetic video with OneVision 2.5
+
+The optional `video` command accepts a local H.264 MP4, timestamped PNG/JPEG frames
+or a duplex stream. It uses the pinned 4B model inside offline rootless Podman on
+the qualified Windows desktop. The model can return a stale answer after a screen
+change. See [setup, CLI and Vox examples, benchmarks and limits](docs/onevision.md).
+Leave `--onevision-cache` unset on `serve` to keep video disabled.
+
 ## CLI cancellation
 
 The local CLI accepts the same cancellation options as `teamy-rust-cli`:

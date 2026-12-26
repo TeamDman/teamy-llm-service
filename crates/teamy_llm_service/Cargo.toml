@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 eyre.workspace = true
 facet.workspace = true
 facet-json.workspace = true
@@ -26,9 +27,10 @@ teamy_llm_burn_qwen35.workspace = true
 teamy_llm_makepad_gguf.workspace = true
 teamy-cancellation = { workspace = true, features = ["inheritance"] }
 tokenizers.workspace = true
+xml-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [features]
 default = []

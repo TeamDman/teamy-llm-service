@@ -61,3 +61,21 @@ filesystem cache. See [measurements and reproducible commands](docs/qwen-perform
 | 2026-12-25T07:55:40-05:00 | direct | 5.275 | 5.797 | 44.055 | Release postB from `2f01695`, tile guard, CLI SHA-256 prefix `518268bd87f2`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.167 s / 0.682 s / 44.743 tok/s. |
 | 2026-12-25T07:56:57-05:00 | direct | 4.896 | 5.423 | 43.586 | Release postC from `2f01695`, tile guard, CLI SHA-256 prefix `518268bd87f2`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.165 s / 0.674 s / 45.233 tok/s. |
 | 2026-12-25T07:58:57-05:00 | direct | 5.113 | 5.619 | 45.442 | Release postD2 from `2f01695`, original, CLI SHA-256 prefix `e83c4d2039d5`. Qwen3.8 27B Q4_K_M, queue prompt, process-cold at 24-token cap. Next 7 warm medians 0.189 s / 0.700 s / 45.072 tok/s. |
+
+## OneVision 2.5 synthetic observations on 2026-12-25
+
+These are separate session benchmarks on the RTX 4090. See [the exact inputs,
+metric boundaries, per-mode p95s and limitations](docs/onevision.md#measurements-on-2026-12-25).
+The rows show the medians for the phase-zero and I+P conditions in each invocation.
+Each input consumed 336 visual tokens. I+P latency excludes the separate CPU packer.
+
+| Toronto time | Invocation | Observations compared | Warm wall ms | Comments |
+| --- | --- | --- | ---: | --- |
+| 18:28 | Initial streaming run, 27 trials | Live MP4 / prepacked I+P | 3775 / 2472 | 9 per condition. Only the MP4 path decoded the clip during timing. |
+| 18:42 | Matched streaming run, 48 trials | Predecoded 2 fps PNG / prepacked I+P | 3014 / 2505 | 12 per condition. Rotated 4 ways with shifted sampling and live MP4. Both read every ID. |
+| 19:18 | Updated validation and cancellation, 12 trials | Predecoded 2 fps PNG / prepacked I+P | 3078 / 2229 | 3 per condition, same four modes. Raw answers matched the first pass of the 48-trial run. |
+| 19:37 | Teardown and cancellation check, 12 trials | Predecoded 2 fps PNG / prepacked I+P | 2813 / 2226 | 3 per condition. Raw answers matched the first pass of the 48-trial run. |
+| 20:02 | Worker ownership and failure diagnostics, 12 trials | Predecoded 2 fps PNG / prepacked I+P | 3088 / 2255 | 3 per condition. All answers matched the first pass. I+P was faster on 2 of the 3 pairs. |
+
+Each of these five runs used the same three synthetic clips in one loaded worker. They do not establish
+general video accuracy or continuous 30 fps throughput.
